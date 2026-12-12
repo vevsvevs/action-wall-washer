@@ -2,11 +2,13 @@
 
 #include <memory>
 #include "esphome/components/light/addressable_light.h"
+#include "esphome/components/light/addressable_light_effect.h"
 #include "esphome/components/socket/socket.h"
 #include "esphome/core/hal.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
 #include "ww_output.h"
+#include "ww_rainbow.h"
 #include "ww_touch.h"
 
 namespace esphome::ww_virtual {
@@ -34,11 +36,24 @@ class VirtualOutput final : public light::AddressableLight {
   // power are applied downstream, after effect generation.
   void write_state(light::LightState *) override {}
 
+  void render_rainbow(uint32_t elapsed) {
+    rainbow_active_ = true;
+    rainbow_ = rainbow_zones(elapsed);
+    // Effects that reuse the previous frame still have a native RGB buffer.
+    for (size_t i = 0; i < pixels_.size(); ++i)
+      pixels_[i] = static_cast<uint8_t>(rainbow_[i] + 0.5f);
+  }
+
+  void stop_rainbow() { rainbow_active_ = false; }
+
   void capture(RenderInput &input, const light::LightState &state, bool artistic_effect, float brightness) const {
     const auto &v = state.current_values;
     if (artistic_effect) {
       input.gain = brightness;
-      std::copy(pixels_.begin(), pixels_.end(), input.target.begin());
+      if (rainbow_active_)
+        input.target = rainbow_;
+      else
+        std::copy(pixels_.begin(), pixels_.end(), input.target.begin());
     } else {
       input.gain = 255.0f * v.get_color_brightness() * brightness;
       for (size_t i = 0; i < input.target.size(); i += 3) {
@@ -53,6 +68,31 @@ class VirtualOutput final : public light::AddressableLight {
   Frame pixels_{};
   std::array<uint8_t, ZONE_COUNT> effect_data_{};
   light::RawBufferColorAccessor internal_accessor_;
+  Levels rainbow_{};
+  bool rainbow_active_{false};
+};
+
+class RainbowEffect final : public light::AddressableLightEffect {
+ public:
+  RainbowEffect(const char *name, VirtualOutput *output) : AddressableLightEffect(name), output_(output) {}
+
+  void start() override {
+    started_ = esphome::millis();
+    if (get_addressable_() == output_) output_->render_rainbow(0);
+  }
+
+  void apply(light::AddressableLight &it, const Color &) override {
+    if (&it == output_) output_->render_rainbow(esphome::millis() - started_);
+  }
+
+  void stop() override {
+    if (get_addressable_() == output_) output_->stop_rainbow();
+    AddressableLightEffect::stop();
+  }
+
+ private:
+  VirtualOutput *output_;
+  uint32_t started_{0};
 };
 
 class Compositor {

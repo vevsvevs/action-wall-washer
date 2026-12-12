@@ -6,7 +6,7 @@
 
 namespace esphome::ww_virtual {
 
-enum class TouchAction { NONE, ON, OFF, BRIGHTNESS_STEP, RAMP_UP, RAMP_DOWN, RAMP_END, NEXT_SHADE };
+enum class TouchAction { NONE, ON, OFF, RAMP_UP, RAMP_DOWN, RAMP_END, NEXT_SHADE };
 
 class TouchGestures {
  public:
@@ -15,89 +15,63 @@ class TouchGestures {
   static constexpr uint32_t MULTI_TAP_GAP_MS = 320;
 
   TouchAction update(uint32_t now, bool pressed, bool light_on) {
-    if (pressed && !pressed_) {
-      pressed_ = true;
-      pressed_at_ = now;
-      ignore_release_ = !light_on;
-      if (!light_on) {
-        taps_ = 0;
-        return TouchAction::ON;
-      }
-      if (settled_(now)) return finish_taps_();
-    }
-
-    if (!light_on) {
-      taps_ = 0;
-      ignore_release_ = true;
-      pressed_ = pressed;
-      if (ramping_) {
-        ramping_ = false;
-        return TouchAction::RAMP_END;
+    if (!light_on || (waiting_for_second_ && now - released_at_ >= MULTI_TAP_GAP_MS))
+      waiting_for_second_ = false;
+    if (state_ == Press::RELEASED) {
+      if (pressed) {
+        state_ = waiting_for_second_ ? Press::SECOND : Press::FIRST;
+        waiting_for_second_ = false;
+        pressed_at_ = now;
+        began_on_ = light_on;
       }
       return TouchAction::NONE;
     }
 
-    if (pressed_ && !ignore_release_) {
-      const uint32_t held = now - pressed_at_;
-      if (taps_ == 0 && held >= HOLD_MS) {
-        ignore_release_ = true;
-        pressed_ = pressed;
-        return TouchAction::OFF;
-      }
-      if (taps_ != 0 && held >= RAMP_HOLD_MS) {
-        const auto taps = taps_;
-        taps_ = 0;
-        ignore_release_ = true;
-        if (!pressed) {
-          pressed_ = false;
-          return TouchAction::NONE;
-        }
-        ramping_ = true;
-        return taps == 1 ? TouchAction::RAMP_UP : TouchAction::RAMP_DOWN;
-      }
+    if (state_ == Press::CONSUMED) {
+      if (!pressed) state_ = Press::RELEASED;
+      return TouchAction::NONE;
+    }
+    if (state_ == Press::RAMP) {
+      if (pressed && light_on) return TouchAction::NONE;
+      state_ = pressed ? Press::CONSUMED : Press::RELEASED;
+      return TouchAction::RAMP_END;
+    }
+    if (began_on_ && !light_on) {
+      state_ = pressed ? Press::CONSUMED : Press::RELEASED;
+      return TouchAction::NONE;
     }
 
-    if (!pressed && pressed_) {
-      pressed_ = false;
-      if (ramping_) {
-        ramping_ = false;
-        return TouchAction::RAMP_END;
-      }
-      if (!ignore_release_) {
-        released_at_ = now;
-        if (++taps_ == 3) {
-          taps_ = 0;
-          return TouchAction::NEXT_SHADE;
-        }
-      }
+    const uint32_t held = now - pressed_at_;
+    const bool second = state_ == Press::SECOND;
+    if (second && held >= RAMP_HOLD_MS) {
+      state_ = pressed ? Press::RAMP : Press::RELEASED;
+      if (!pressed) return TouchAction::NONE;
+      const auto action = next_ramp_up_ ? TouchAction::RAMP_UP : TouchAction::RAMP_DOWN;
+      next_ramp_up_ = !next_ramp_up_;
+      return action;
     }
-
-    if (!pressed_ && settled_(now)) return finish_taps_();
+    if (!second && held >= HOLD_MS) {
+      state_ = pressed ? Press::CONSUMED : Press::RELEASED;
+      return began_on_ ? TouchAction::OFF : TouchAction::NONE;
+    }
+    if (pressed) return TouchAction::NONE;
+    state_ = Press::RELEASED;
+    if (!began_on_) return light_on ? TouchAction::NONE : TouchAction::ON;
+    if (second) return TouchAction::NEXT_SHADE;
+    released_at_ = now;
+    waiting_for_second_ = true;
     return TouchAction::NONE;
   }
 
  private:
-  bool settled_(uint32_t now) const { return taps_ && now - released_at_ >= MULTI_TAP_GAP_MS; }
+  enum class Press { RELEASED, FIRST, SECOND, RAMP, CONSUMED };
 
-  TouchAction finish_taps_() {
-    const auto taps = taps_;
-    taps_ = 0;
-    return taps == 1 ? TouchAction::BRIGHTNESS_STEP : TouchAction::NONE;
-  }
-
+  Press state_{Press::RELEASED};
   uint32_t pressed_at_{0}, released_at_{0};
-  uint8_t taps_{0};
-  bool pressed_{false}, ignore_release_{false}, ramping_{false};
+  bool waiting_for_second_{false}, began_on_{false}, next_ramp_up_{true};
 };
 
 inline constexpr float MIN_TOUCH_BRIGHTNESS = 0.005f;
-
-inline float next_brightness_step(float current) {
-  constexpr float half_ha_code = 0.5f / 255.0f;
-  for (const float step : {MIN_TOUCH_BRIGHTNESS, 0.02f, 0.08f, 0.28f, 1.0f})
-    if (current < step - half_ha_code) return step;
-  return MIN_TOUCH_BRIGHTNESS;
-}
 
 class TouchRamp {
  public:

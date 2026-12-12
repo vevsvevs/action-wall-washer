@@ -10,7 +10,7 @@ esphome:
   name_add_mac_suffix: true
   project:
     name: vevsvevs.action-wall-washer
-    version: "1.0.5"
+    version: "1.0.6"
   min_version: 2026.11.1
   loop_interval: 2ms
   on_boot:
@@ -25,15 +25,6 @@ esphome:
           const uint32_t now = millis();
           const bool light_on = light.remote_values.is_on();
           const auto action = touch_gestures.update(now, id(touch_button).state, light_on);
-          auto set_brightness = [&](float level, bool stream, bool ramp_end) {
-            if (stream) {
-              auto call = id(stream_brightness).make_call();
-              call.set_value(level * 100.0f);
-              call.perform();
-            } else {
-              light.make_call().set_brightness(level).set_transition_length(ramp_end ? 0 : 250).perform();
-            }
-          };
           switch (action) {
             case TouchAction::ON:
               light.turn_on().perform();
@@ -41,13 +32,6 @@ esphome:
             case TouchAction::OFF:
               light.turn_off().perform();
               break;
-            case TouchAction::BRIGHTNESS_STEP: {
-              const bool stream = compositor.active();
-              const float current = stream ? id(stream_brightness).state / 100.0f
-                                           : light.remote_values.get_brightness();
-              set_brightness(next_brightness_step(current), stream, false);
-              break;
-            }
             case TouchAction::RAMP_UP:
             case TouchAction::RAMP_DOWN: {
               const bool stream = compositor.active();
@@ -58,7 +42,16 @@ esphome:
             }
             case TouchAction::RAMP_END:
               if (touch_ramp.active()) {
-                if (light_on) set_brightness(touch_ramp.level(now), touch_ramp.stream(), true);
+                if (light_on) {
+                  const float level = touch_ramp.level(now);
+                  if (touch_ramp.stream()) {
+                    auto call = id(stream_brightness).make_call();
+                    call.set_value(level * 100.0f);
+                    call.perform();
+                  } else {
+                    light.make_call().set_brightness(level).set_transition_length(0).perform();
+                  }
+                }
                 touch_ramp.finish();
               }
               break;
@@ -160,10 +153,9 @@ light:
           lambda: |-
             // The compositor takes over only while a UDP source is active.
             (void) initial_run;
-      - addressable_rainbow:
+      - ww_rainbow:
           name: "Rainbow"
-          speed: 10
-          width: 3
+          output_id: normal_pixels
       - addressable_rainbow:
           name: "Rainbow fast"
           speed: 40
