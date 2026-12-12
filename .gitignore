@@ -1,0 +1,8 @@
+/.pio/
+/.esphome/
+/esphome/.esphome/
+/esphome/.pio/
+/secrets.yaml
+/esphome/secrets.yaml
+/esphome/test_pipeline
+__pycache__/
