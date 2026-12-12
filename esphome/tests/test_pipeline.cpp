@@ -189,6 +189,40 @@ int main() {
   input.power = 1.0f;
   assert(output.next(targets.next(input, 1001250))[7] == 0);
 
+  // Rainbow uses the time of each RGB step, including steps between the
+  // old 8-bit hue changes, with the original speed and three-zone spacing.
+  TargetPipeline rainbow;
+  RenderInput rainbow_input;
+  rainbow_input.power = 1.0f;
+  rainbow_input.source = Source::EFFECT;
+  rainbow_input.filter_us = 500000;
+  rainbow_input.rainbow = {10, 3};
+  auto previous = rainbow.next(rainbow_input, 0).levels;
+  assert(previous[0] == 240.0f && previous[1] == 0.0f && previous[2] == 0.0f);
+  assert(previous[4] > previous[3] && previous[4] > previous[5]);
+  assert(previous[8] > previous[6] && previous[8] > previous[7]);
+  for (uint32_t t = 1250; t <= 6600000; t += 1250) {
+    const auto levels = rainbow.next(rainbow_input, t).levels;
+    assert(levels != previous);
+    for (size_t i = 0; i < levels.size(); ++i)
+      assert(std::abs(levels[i] - previous[i]) < 0.26f);
+    previous = levels;
+  }
+  TargetPipeline slow, fast;
+  slow.next(rainbow_input, 0);
+  const auto slow_levels = slow.next(rainbow_input, 1024000).levels;
+  rainbow_input.rainbow.speed = 40;
+  fast.next(rainbow_input, 0);
+  assert(fast.next(rainbow_input, 256000).levels == slow_levels);
+
+  TargetPipeline wrapping, reference;
+  rainbow_input.rainbow.speed = 10;
+  constexpr uint32_t near_wrap = 0xfffffe00U;
+  const uint32_t same_phase = near_wrap % 6553600U;
+  assert(wrapping.next(rainbow_input, near_wrap).levels == reference.next(rainbow_input, same_phase).levels);
+  assert(wrapping.next(rainbow_input, near_wrap + 1250U).levels ==
+         reference.next(rainbow_input, same_phase + 1250U).levels);
+
   TouchGestures touch;
   auto event = [&](uint32_t t, bool press, bool on = true) { return touch.update(t, press, on); };
   assert(event(100, true, false) == TouchAction::ON);

@@ -2,6 +2,7 @@
 
 #include <memory>
 #include "esphome/components/light/addressable_light.h"
+#include "esphome/components/light/addressable_light_effect.h"
 #include "esphome/components/socket/socket.h"
 #include "esphome/core/hal.h"
 #include "esphome/core/helpers.h"
@@ -33,12 +34,14 @@ class VirtualOutput final : public light::AddressableLight {
   // Native addressable effects use this RAM buffer. Overall brightness and
   // power are applied downstream, after effect generation.
   void write_state(light::LightState *) override {}
+  void set_rainbow(RainbowConfig config) { rainbow_ = config; }
 
   void capture(RenderInput &input, const light::LightState &state, bool artistic_effect, float brightness) const {
     const auto &v = state.current_values;
     if (artistic_effect) {
       input.gain = brightness;
-      std::copy(pixels_.begin(), pixels_.end(), input.target.begin());
+      input.rainbow = rainbow_;
+      if (rainbow_.width == 0) std::copy(pixels_.begin(), pixels_.end(), input.target.begin());
     } else {
       input.gain = 255.0f * v.get_color_brightness() * brightness;
       for (size_t i = 0; i < input.target.size(); i += 3) {
@@ -53,6 +56,31 @@ class VirtualOutput final : public light::AddressableLight {
   Frame pixels_{};
   std::array<uint8_t, ZONE_COUNT> effect_data_{};
   light::RawBufferColorAccessor internal_accessor_;
+  RainbowConfig rainbow_{};
+};
+
+class RainbowEffect final : public light::AddressableRainbowLightEffect {
+ public:
+  RainbowEffect(const char *name, VirtualOutput *output, uint32_t speed, uint16_t width)
+      : AddressableRainbowLightEffect(name), output_(output), config_{speed, width} {
+    // Keep ESPHome's pixel buffer available to effects that read the
+    // previous frame. The RGB task uses the settings for the visible output.
+    set_speed(speed);
+    set_width(width);
+  }
+
+  void start() override {
+    if (get_addressable_() == output_) output_->set_rainbow(config_);
+  }
+
+  void stop() override {
+    if (get_addressable_() == output_) output_->set_rainbow({});
+    AddressableRainbowLightEffect::stop();
+  }
+
+ private:
+  VirtualOutput *output_;
+  RainbowConfig config_;
 };
 
 class Compositor {
