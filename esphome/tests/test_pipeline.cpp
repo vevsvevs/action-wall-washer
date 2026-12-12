@@ -5,6 +5,19 @@
 
 using namespace esphome::ww_virtual;
 
+struct PipelineFixture {
+  Frame next(const RenderInput &input, uint32_t now) {
+    prepared = targets.next(input, now);
+    return output.next(prepared);
+  }
+
+  const Levels &levels() const { return prepared.levels; }
+
+  TargetPipeline targets;
+  OutputDither output;
+  PreparedFrame prepared;
+};
+
 int main() {
   UdpActivity signal;
   signal.packet(10);
@@ -29,7 +42,7 @@ int main() {
   assert(period_for_rate(800) == 1250);
   assert(period_for_rate(1000) == 1250);
 
-  RenderPipeline fixed;
+  PipelineFixture fixed;
   RenderInput input;
   input.power = 1.0f;
   input.target.fill(1.25f);
@@ -44,7 +57,7 @@ int main() {
     for (auto v : frame) assert(v == frame[0] && (v == 1 || v == 2));
     sum += frame[0];
   }
-  assert(sum == 5);  // Same quarter-code sequence as HDMI Box.
+  assert(sum == 5);
   input.transitioning = false;
   assert(fixed.next(input, 15000)[0] == 1);
   input.power = 0.0f;
@@ -52,7 +65,7 @@ int main() {
 
   // Effects retain raw RGB and dither brightness-scaled animation frames
   // even after ESPHome's transition ends.
-  RenderPipeline effect;
+  PipelineFixture effect;
   input.source = Source::EFFECT;
   input.power = 1.0f;
   input.gain = 0.25f;
@@ -76,7 +89,7 @@ int main() {
   assert((effect.next(input, 7500) == Frame{100, 0, 0, 0, 40, 0, 0, 0, 0}));
 
   // The UDP response depends on elapsed time and is source-local.
-  RenderPipeline regular, jittered;
+  PipelineFixture regular, jittered;
   input.source = Source::UDP;
   input.gain = 1.0f;
   input.filter_us = 100000;
@@ -93,7 +106,7 @@ int main() {
 
   // At zero filter, different UDP targets still use dithering while moving.
   // A static UDP target keeps dithering while RAW remains the source.
-  RenderPipeline raw;
+  PipelineFixture raw;
   input.filter_us = 0;
   input.gain = 0.5f;
   bool saw_zero = false, saw_one = false;
@@ -106,7 +119,7 @@ int main() {
   }
   assert(saw_zero && saw_one);
   for (uint32_t tau : {0U, 100000U, 400000U}) {
-    RenderPipeline static_raw;
+    PipelineFixture static_raw;
     input.filter_us = tau;
     input.target.fill(1.0f);
     for (uint32_t t = 0; t < 3000000; t += 1250) static_raw.next(input, t);
@@ -127,7 +140,7 @@ int main() {
 
   // With the filter enabled, dithering persists while a target is being
   // approached, and a switch to manual fades from the rendered levels.
-  RenderPipeline fades;
+  PipelineFixture fades;
   input.filter_us = 100000;
   input.gain = 1.0f;
   input.target.fill(1.25f);
@@ -149,6 +162,32 @@ int main() {
   for (uint32_t t : {2425000U, 2426250U, 2427500U, 2428750U})
     assert(fades.next(input, t)[0] == 4);
   assert(fades.next(input, 2550000) == Frame{});
+
+  // The writer can keep dithering the same snapshot independently of the
+  // producer. Values below a quarter still contribute to the average.
+  TargetPipeline targets;
+  OutputDither output;
+  input.source = Source::UDP;
+  input.filter_us = 0;
+  input.target = {0.12f, 0.13f, 0.375f, 1.24f, 254.96f, 255.0f, 0.0f, 0.30f, 1.0f};
+  const auto prepared = targets.next(input, 0);
+  sums = {};
+  for (unsigned step = 0; step < 800; ++step) {
+    const auto frame = output.next(prepared);
+    for (size_t i = 0; i < frame.size(); ++i) sums[i] += frame[i];
+  }
+  assert(sums[0] == 96 && sums[1] == 104 && sums[2] == 300);
+  for (size_t i = 0; i < sums.size(); ++i)
+    assert(std::abs(float(sums[i]) - prepared.levels[i] * 800.0f) <= 1.0f);
+
+  // Even if the writer misses the intervening off snapshot, it must start
+  // a fresh error sequence when a new source generation reaches it.
+  output.reset_error();
+  assert(output.next(prepared)[7] == 0);
+  input.power = 0.0f;
+  targets.next(input, 1000000);
+  input.power = 1.0f;
+  assert(output.next(targets.next(input, 1001250))[7] == 0);
 
   TouchGestures touch;
   auto event = [&](uint32_t t, bool press, bool on = true) { return touch.update(t, press, on); };

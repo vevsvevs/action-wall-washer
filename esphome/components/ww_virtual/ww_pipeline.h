@@ -8,8 +8,6 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "strip_dither.h"
-
 namespace esphome::ww_virtual {
 
 inline constexpr size_t ZONE_COUNT = 3;
@@ -64,14 +62,22 @@ struct RenderInput {
   }
 };
 
-// Mirrors the Box's UDP filter and brightness-scaled source crossfade.
-// ESPHome supplies the floating manual transition and animation pixels.
-class RenderPipeline {
+struct PreparedFrame {
+  Levels levels{};
+  uint32_t generation{0};
+  bool on{false}, dither{false};
+};
+
+// Runs in the RGB preparation task. ESPHome supplies manual transition values
+// and animation pixels.
+class TargetPipeline {
  public:
-  Frame next(const RenderInput &input, uint32_t now) {
+  PreparedFrame next(const RenderInput &input, uint32_t now) {
     if (input.power <= 0.0f) {
-      *this = {};
-      return {};
+      if (initialized_) ++generation_;
+      initialized_ = false;
+      fade_duration_ = 0;
+      return {{}, generation_, false, false};
     }
 
     const bool source_changed = initialized_ && input.source != source_;
@@ -80,7 +86,6 @@ class RenderPipeline {
       fade_started_ = now;
       const bool switching_udp = source_ == Source::UDP || input.source == Source::UDP;
       fade_duration_ = switching_udp && input.source != Source::EFFECT ? input.source_transition_us : 0U;
-      errors_.fill(0);
     }
     const auto elapsed = now - last_;
     const bool udp = input.source == Source::UDP;
@@ -91,43 +96,58 @@ class RenderPipeline {
     const auto fade_elapsed = now - fade_started_;
     if (fade_elapsed >= fade_duration_) fade_duration_ = 0;
     const float blend = fade_duration_ ? float(fade_elapsed) / float(fade_duration_) : 1.0f;
+    // UDP and effects keep dithering. Manual colors use whole codes after
+    // the transition or touch adjustment ends.
+    const bool dither = udp || effect || input.transitioning;
+    if (!initialized_ || source_changed || dither != dither_) ++generation_;
+    PreparedFrame frame{{}, generation_, true, dither};
     for (size_t i = 0; i < filtered_.size(); ++i) {
       const float target = input.target[i] * input.gain;
       auto &level = filtered_[i];
       level += (target - level) * alpha;
       if (std::abs(level - target) < 0.001f) level = target;
       mixed_[i] = blend < 1.0f ? fade_from_[i] + (level - fade_from_[i]) * blend : level;
-    }
-
-    // UDP RAW and art effects stay dithered. Manual colors settle to
-    // stable codes once the transition or touch adjustment ends.
-    const bool dither = udp || effect || input.transitioning;
-    if (!dither) errors_.fill(0);
-    Frame frame{};
-    for (size_t i = 0; i < frame.size(); ++i) {
-      const float value = std::clamp(mixed_[i] * input.power, 0.0f, 255.0f);
-      if (dither) {
-        const auto quarters = static_cast<uint16_t>(std::floor(value * 4.0f + 0.5f));
-        frame[i] = syncbox::dither_strip_quarters(quarters, errors_[i]);
-      } else {
-        frame[i] = static_cast<uint8_t>(value + 0.5f);
-      }
+      frame.levels[i] = std::clamp(mixed_[i] * input.power, 0.0f, 255.0f);
     }
     initialized_ = true;
+    dither_ = dither;
     last_ = now;
     source_ = input.source;
     return frame;
   }
 
-  void reset_error() { errors_.fill(0); }
-  const Levels &levels() const { return mixed_; }
-
  private:
   Levels filtered_{}, mixed_{}, fade_from_{};
-  std::array<int8_t, Frame{}.size()> errors_{};
-  uint32_t last_{0}, fade_started_{0}, fade_duration_{0};
+  uint32_t last_{0}, fade_started_{0}, fade_duration_{0}, generation_{0};
   Source source_{Source::MANUAL};
-  bool initialized_{false};
+  bool initialized_{false}, dither_{false};
+};
+
+// The output task owns the error accumulator. It advances every output step
+// even if preparation has not published a new target since the previous step.
+class OutputDither {
+ public:
+  Frame next(const PreparedFrame &target) {
+    if (generation_ != target.generation) {
+      reset_error();
+      generation_ = target.generation;
+    }
+    Frame frame{};
+    for (size_t i = 0; i < frame.size(); ++i) {
+      float value = target.levels[i];
+      if (target.dither) value += errors_[i];
+      const auto code = static_cast<uint8_t>(std::clamp(static_cast<int>(value + 0.5f), 0, 255));
+      frame[i] = code;
+      if (target.dither) errors_[i] = value - code;
+    }
+    return frame;
+  }
+
+  void reset_error() { errors_.fill(0); }
+
+ private:
+  Levels errors_{};
+  uint32_t generation_{0};
 };
 
 }  // namespace esphome::ww_virtual

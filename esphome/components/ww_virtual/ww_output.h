@@ -6,8 +6,8 @@
 
 namespace esphome::ww_virtual {
 
-// Main task publishes snapshots. The output task owns the SPI peripheral,
-// working buffers, filters and quantization state.
+// The main task publishes input snapshots. The preparation task publishes
+// RGB targets, and the higher-priority output task owns dithering and SPI.
 class StripOutput {
  public:
   void setup();
@@ -16,12 +16,15 @@ class StripOutput {
 
  private:
   void configure_timer_(uint32_t period);
+  void prepare_();
   void run_();
 
   RenderInput pending_{};
-  uint32_t requested_period_{0}, period_{0};
+  PreparedFrame prepared_{};
+  uint32_t requested_period_{0}, prepared_period_{0}, period_{0};
   bool ready_{false}, timer_initialized_{false}, timer_running_{false};
-  uint32_t frames_{0}, faults_{0}, steps_{0}, late_steps_{0}, max_step_gap_us_{0}, stats_ms_{0};
+  uint32_t frames_{0}, faults_{0}, steps_{0}, late_steps_{0}, max_step_gap_us_{0};
+  uint32_t preparations_{0}, max_prepare_us_{0}, stats_ms_{0};
 };
 
 }  // namespace esphome::ww_virtual

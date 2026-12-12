@@ -34,6 +34,7 @@ constexpr size_t WIRE_BYTES = 2 * PADDING + Frame{}.size() * 8;
 constexpr uint32_t SPI_LENGTH = (WIRE_BYTES << SPI_TX_TRAHS_LEN_POSI) | SPI_TX_FINISH_EN;
 
 TaskHandle_t worker_task = nullptr;
+TaskHandle_t prepare_task = nullptr;
 StaticSemaphore_t done_storage;
 SemaphoreHandle_t dma_done = nullptr;
 alignas(4) std::array<uint8_t, WIRE_BYTES> wire{};
@@ -44,8 +45,9 @@ void write_reg(uint32_t addr, uint32_t value) { *reinterpret_cast<volatile uint3
 void notify_timer(UINT8) {
   BaseType_t wake = pdFALSE;
   if (worker_task) vTaskNotifyGiveFromISR(worker_task, &wake);
-  // Match Sync Box: use the same tick for strip output and for producing
-  // fresh ESPHome effect and transition values.
+  if (prepare_task) vTaskNotifyGiveFromISR(prepare_task, &wake);
+  // Match Sync Box: the same tick also requests fresh ESPHome effect and
+  // transition values.
   App.wake_loop_isrsafe(&wake);
   if (wake != pdFALSE) ::vTaskSwitchContext();
 }
@@ -188,13 +190,23 @@ bool send_frame(const Frame &frame) {
 void StripOutput::setup() {
   if (ready_) return;
   setup_spi();
-  const auto priority = std::min<UBaseType_t>(uxTaskPriorityGet(nullptr) + 1U, configMAX_PRIORITIES - 1);
+  const auto output_priority = std::min<UBaseType_t>(uxTaskPriorityGet(nullptr) + 2U, configMAX_PRIORITIES - 1);
+  const auto prepare_priority = output_priority - 1U;
+  if (xTaskCreate([](void *self) { static_cast<StripOutput *>(self)->prepare_(); },
+                  "ww_rgb", 1024, this, prepare_priority, &prepare_task) != pdPASS) {
+    ESP_LOGE(TAG, "Could not start RGB preparation task");
+    return;
+  }
   ready_ = xTaskCreate([](void *self) { static_cast<StripOutput *>(self)->run_(); },
-                       "ww_spi_tx", 1024, this, priority, &worker_task) == pdPASS;
-  if (!ready_)
+                       "ww_spi_tx", 1024, this, output_priority, &worker_task) == pdPASS;
+  if (!ready_) {
+    vTaskDelete(prepare_task);
+    prepare_task = nullptr;
     ESP_LOGE(TAG, "Could not start strip output task");
-  else
-    ESP_LOGI(TAG, "P16 SPI %s, dedicated strip task", dma_ready ? "DMA" : "FIFO");
+    return;
+  }
+  ESP_LOGI(TAG, "P16 SPI %s, RGB task priority=%u, strip task priority=%u",
+           dma_ready ? "DMA" : "FIFO", unsigned(prepare_priority), unsigned(output_priority));
 }
 
 void StripOutput::configure_timer_(uint32_t period) {
@@ -241,23 +253,53 @@ void StripOutput::submit(const RenderInput &input, uint16_t hz, bool timed) {
     wake = period != requested_period_ || (period == 0 && changed);
     requested_period_ = period;
   }
-  if (wake) xTaskNotifyGive(worker_task);
+  if (wake) xTaskNotifyGive(prepare_task);
 }
 
-void StripOutput::run_() {
-  Frame sent{};
-  RenderPipeline pipeline;
-  bool valid = false, wire_started = false, timed_step_seen = false;
-  uint32_t previous_step = 0, wire_end = 0;
-  TickType_t wait = pdMS_TO_TICKS(1000);
+void StripOutput::prepare_() {
+  TargetPipeline pipeline;
+  uint32_t previous_period = 0;
   while (true) {
-    ulTaskNotifyTake(pdTRUE, wait);
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
     RenderInput input;
     uint32_t period;
     {
       const InterruptLock lock;
       input = pending_;
       period = requested_period_;
+    }
+    const uint32_t start = wire_micros();
+    const auto frame = pipeline.next(input, start);
+    const uint32_t duration = wire_micros() - start;
+    {
+      const InterruptLock lock;
+      prepared_ = frame;
+      prepared_period_ = period;
+      ++preparations_;
+      max_prepare_us_ = std::max(max_prepare_us_, duration);
+    }
+    // At an active cadence the writer picks up a new period on its next
+    // wake. Notify directly when entering or leaving that cadence.
+    const bool wake_output = period == 0 || previous_period == 0;
+    previous_period = period;
+    if (wake_output) xTaskNotifyGive(worker_task);
+  }
+}
+
+void StripOutput::run_() {
+  Frame sent{};
+  OutputDither dither;
+  bool valid = false, wire_started = false, timed_step_seen = false;
+  uint32_t previous_step = 0, wire_end = 0;
+  TickType_t wait = pdMS_TO_TICKS(1000);
+  while (true) {
+    const uint32_t notifications = ulTaskNotifyTake(pdTRUE, wait);
+    PreparedFrame target;
+    uint32_t period;
+    {
+      const InterruptLock lock;
+      target = prepared_;
+      period = prepared_period_;
     }
     if (period != period_) {
       configure_timer_(period);
@@ -271,8 +313,12 @@ void StripOutput::run_() {
       wait = fallback_ticks;
     }
 
-    // ulTaskNotifyTake clears accumulated notifications. Render the latest
-    // input once, even if a late transfer left a shorter gap to this wake.
+    // With no timer notification, the writer's timeout wakes preparation.
+    if (period && notifications == 0) xTaskNotifyGive(prepare_task);
+
+    // Consume the latest complete target without waiting for preparation.
+    // ulTaskNotifyTake clears accumulated notifications, so missed slots
+    // never produce a burst of writes.
     const uint32_t now = wire_micros();
     if (period) {
       const uint32_t expected = timer_running_ ? period : fallback_ticks * tick_us;
@@ -286,8 +332,8 @@ void StripOutput::run_() {
       previous_step = now;
       timed_step_seen = true;
     }
-    const auto frame = pipeline.next(input, now);
-    const bool refresh = input.power > 0.0f && now - wire_end >= 1000000U;
+    const auto frame = dither.next(target);
+    const bool refresh = target.on && now - wire_end >= 1000000U;
     if (valid && !refresh && frame == sent) continue;
 
     const uint32_t since_wire = wire_micros() - wire_end;
@@ -305,13 +351,13 @@ void StripOutput::run_() {
     if (valid)
       sent = frame;
     else
-      pipeline.reset_error();
+      dither.reset_error();
   }
 }
 
 void StripOutput::log_stats(uint32_t now) {
   if (!ready_ || now - stats_ms_ < 30000U) return;
-  uint32_t frames, faults, steps, late, longest, period;
+  uint32_t frames, faults, steps, late, longest, period, preparations, prepare_us;
   bool timer;
   {
     const InterruptLock lock;
@@ -322,12 +368,16 @@ void StripOutput::log_stats(uint32_t now) {
     longest = max_step_gap_us_;
     period = period_;
     timer = timer_running_;
+    preparations = preparations_;
+    prepare_us = max_prepare_us_;
     frames_ = faults_ = steps_ = late_steps_ = max_step_gap_us_ = 0;
+    preparations_ = max_prepare_us_ = 0;
   }
   const float seconds = float(now - stats_ms_) / 1000.0f;
-  ESP_LOGI(TAG, "steps/s=%.1f tx/s=%.1f period_us=%u clock=%s max_step_gap_us=%u late_steps=%u faults=%u",
+  ESP_LOGI(TAG, "steps/s=%.1f tx/s=%.1f period_us=%u clock=%s max_step_gap_us=%u late_steps=%u faults=%u "
+                "rgb/s=%.1f max_rgb_us=%u",
            steps / seconds, frames / seconds, unsigned(period), !period ? "idle" : timer ? "timer" : "RTOS",
-           unsigned(longest), unsigned(late), unsigned(faults));
+           unsigned(longest), unsigned(late), unsigned(faults), preparations / seconds, unsigned(prepare_us));
   stats_ms_ = now;
 }
 
