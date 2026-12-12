@@ -34,7 +34,7 @@ constexpr size_t WIRE_BYTES = 2 * PADDING + Frame{}.size() * 8;
 constexpr uint32_t SPI_LENGTH = (WIRE_BYTES << SPI_TX_TRAHS_LEN_POSI) | SPI_TX_FINISH_EN;
 
 TaskHandle_t worker_task = nullptr;
-TaskHandle_t prepare_task = nullptr;
+volatile uint32_t timer_ticks = 0;
 StaticSemaphore_t done_storage;
 SemaphoreHandle_t dma_done = nullptr;
 alignas(4) std::array<uint8_t, WIRE_BYTES> wire{};
@@ -43,11 +43,10 @@ bool dma_ready = false;
 void write_reg(uint32_t addr, uint32_t value) { *reinterpret_cast<volatile uint32_t *>(uintptr_t(addr)) = value; }
 
 void notify_timer(UINT8) {
+  timer_ticks = timer_ticks + 1U;
   BaseType_t wake = pdFALSE;
   if (worker_task) vTaskNotifyGiveFromISR(worker_task, &wake);
-  if (prepare_task) vTaskNotifyGiveFromISR(prepare_task, &wake);
-  // Match Sync Box: the same tick also requests fresh ESPHome effect and
-  // transition values.
+  // Match Sync Box: the same tick wakes the main loop to prepare RGB.
   App.wake_loop_isrsafe(&wake);
   if (wake != pdFALSE) ::vTaskSwitchContext();
 }
@@ -190,23 +189,14 @@ bool send_frame(const Frame &frame) {
 void StripOutput::setup() {
   if (ready_) return;
   setup_spi();
-  const auto output_priority = std::min<UBaseType_t>(uxTaskPriorityGet(nullptr) + 2U, configMAX_PRIORITIES - 1);
-  const auto prepare_priority = output_priority - 1U;
-  if (xTaskCreate([](void *self) { static_cast<StripOutput *>(self)->prepare_(); },
-                  "ww_rgb", 1024, this, prepare_priority, &prepare_task) != pdPASS) {
-    ESP_LOGE(TAG, "Could not start RGB preparation task");
-    return;
-  }
+  const auto output_priority = std::min<UBaseType_t>(uxTaskPriorityGet(nullptr) + 1U, configMAX_PRIORITIES - 1);
   ready_ = xTaskCreate([](void *self) { static_cast<StripOutput *>(self)->run_(); },
                        "ww_spi_tx", 1024, this, output_priority, &worker_task) == pdPASS;
   if (!ready_) {
-    vTaskDelete(prepare_task);
-    prepare_task = nullptr;
     ESP_LOGE(TAG, "Could not start strip output task");
     return;
   }
-  ESP_LOGI(TAG, "P16 SPI %s, RGB task priority=%u, strip task priority=%u",
-           dma_ready ? "DMA" : "FIFO", unsigned(prepare_priority), unsigned(output_priority));
+  ESP_LOGI(TAG, "P16 SPI %s, strip task priority=%u", dma_ready ? "DMA" : "FIFO", unsigned(output_priority));
 }
 
 void StripOutput::configure_timer_(uint32_t period) {
@@ -245,45 +235,40 @@ void StripOutput::configure_timer_(uint32_t period) {
 void StripOutput::submit(const RenderInput &input, uint16_t hz, bool timed) {
   if (!ready_) return;
   const uint32_t period = timed ? period_for_rate(hz) : 0U;
-  bool wake;
+  const uint32_t previous_period = prepared_period_;
+  const bool period_changed = period != previous_period;
+  if (period == 0 && !period_changed && last_input_ == input) return;
+
+  uint32_t start, tick;
+  bool hardware_clock;
   {
     const InterruptLock lock;
-    const bool changed = !(pending_ == input);
-    if (changed) pending_ = input;
-    wake = period != requested_period_ || (period == 0 && changed);
-    requested_period_ = period;
+    start = wire_micros_locked();
+    tick = timer_ticks;
+    hardware_clock = timer_running_ && period_ == period;
   }
-  if (wake) xTaskNotifyGive(prepare_task);
-}
+  const bool source_changed = input.source != last_input_.source || (input.power > 0) != (last_input_.power > 0);
+  if (period && !period_changed && !source_changed) {
+    // Sample the newest tick once. Other main-loop wakes need no extra
+    // filtering step, and missed ticks do not require a catch-up burst.
+    const bool due = hardware_clock ? tick != last_timer_tick_ : start - last_prepared_us_ >= period;
+    if (!due) return;
+  }
+  last_timer_tick_ = tick;
+  last_prepared_us_ = start;
+  last_input_ = input;
 
-void StripOutput::prepare_() {
-  TargetPipeline pipeline;
-  uint32_t previous_period = 0;
-  while (true) {
-    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-    RenderInput input;
-    uint32_t period;
-    {
-      const InterruptLock lock;
-      input = pending_;
-      period = requested_period_;
-    }
-    const uint32_t start = wire_micros();
-    const auto frame = pipeline.next(input, start);
-    const uint32_t duration = wire_micros() - start;
-    {
-      const InterruptLock lock;
-      prepared_ = frame;
-      prepared_period_ = period;
-      ++preparations_;
-      max_prepare_us_ = std::max(max_prepare_us_, duration);
-    }
-    // At an active cadence the writer picks up a new period on its next
-    // wake. Notify directly when entering or leaving that cadence.
-    const bool wake_output = period == 0 || previous_period == 0;
-    previous_period = period;
-    if (wake_output) xTaskNotifyGive(worker_task);
+  const auto frame = targets_.next(input, start);
+  const uint32_t duration = wire_micros() - start;
+  {
+    const InterruptLock lock;
+    prepared_ = frame;
+    prepared_period_ = period;
+    ++preparations_;
+    max_prepare_us_ = std::max(max_prepare_us_, duration);
   }
+  // A running timer or RTOS timeout delivers the next timed write.
+  if (period == 0 || previous_period == 0) xTaskNotifyGive(worker_task);
 }
 
 void StripOutput::run_() {
@@ -313,8 +298,8 @@ void StripOutput::run_() {
       wait = fallback_ticks;
     }
 
-    // With no timer notification, the writer's timeout wakes preparation.
-    if (period && notifications == 0) xTaskNotifyGive(prepare_task);
+    // With no timer notification, the writer's timeout also wakes the main loop.
+    if (period && notifications == 0) App.wake_loop_threadsafe();
 
     // Consume the latest complete target without waiting for preparation.
     // ulTaskNotifyTake clears accumulated notifications, so missed slots

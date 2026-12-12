@@ -8,8 +8,6 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "ww_rainbow.h"
-
 namespace esphome::ww_virtual {
 
 inline constexpr size_t ZONE_COUNT = 3;
@@ -52,15 +50,13 @@ enum class Source : uint8_t { MANUAL, UDP, EFFECT };
 
 struct RenderInput {
   Levels target{};
-  RainbowConfig rainbow{};
   float power{0.0f}, gain{1.0f};
   uint32_t filter_us{100000}, source_transition_us{250000};
   Source source{Source::MANUAL};
   bool transitioning{false};
 
   bool operator==(const RenderInput &other) const {
-    return target == other.target && rainbow == other.rainbow && power == other.power && gain == other.gain &&
-           filter_us == other.filter_us &&
+    return target == other.target && power == other.power && gain == other.gain && filter_us == other.filter_us &&
            source_transition_us == other.source_transition_us && source == other.source &&
            transitioning == other.transitioning;
   }
@@ -72,8 +68,8 @@ struct PreparedFrame {
   bool on{false}, dither{false};
 };
 
-// Runs in the RGB preparation task. ESPHome supplies manual transition values
-// and pixels for effects that are generated in the main loop.
+// Runs in the main loop. ESPHome supplies manual transition values and
+// animation pixels.
 class TargetPipeline {
  public:
   PreparedFrame next(const RenderInput &input, uint32_t now) {
@@ -81,7 +77,6 @@ class TargetPipeline {
       if (initialized_) ++generation_;
       initialized_ = false;
       fade_duration_ = 0;
-      rainbow_ = {};
       return {{}, generation_, false, false};
     }
 
@@ -95,14 +90,6 @@ class TargetPipeline {
     const auto elapsed = now - last_;
     const bool udp = input.source == Source::UDP;
     const bool effect = input.source == Source::EFFECT;
-    const auto rainbow = effect ? input.rainbow : RainbowConfig{};
-    Levels target_levels = input.target;
-    if (rainbow.width != 0) {
-      rainbow_phase_.update(rainbow, now);
-      rainbow_phase_.colors(target_levels);
-    } else if (rainbow_.width != 0) {
-      rainbow_phase_ = {};
-    }
     const float alpha = !udp || !initialized_ || source_changed || input.filter_us == 0
                             ? 1.0f
                             : 1.0f - std::exp(-float(elapsed) / float(input.filter_us));
@@ -112,10 +99,10 @@ class TargetPipeline {
     // UDP and effects keep dithering. Manual colors use whole codes after
     // the transition or touch adjustment ends.
     const bool dither = udp || effect || input.transitioning;
-    if (!initialized_ || source_changed || dither != dither_ || !(rainbow == rainbow_)) ++generation_;
+    if (!initialized_ || source_changed || dither != dither_) ++generation_;
     PreparedFrame frame{{}, generation_, true, dither};
     for (size_t i = 0; i < filtered_.size(); ++i) {
-      const float target = target_levels[i] * input.gain;
+      const float target = input.target[i] * input.gain;
       auto &level = filtered_[i];
       level += (target - level) * alpha;
       if (std::abs(level - target) < 0.001f) level = target;
@@ -124,7 +111,6 @@ class TargetPipeline {
     }
     initialized_ = true;
     dither_ = dither;
-    rainbow_ = rainbow;
     last_ = now;
     source_ = input.source;
     return frame;
@@ -132,8 +118,6 @@ class TargetPipeline {
 
  private:
   Levels filtered_{}, mixed_{}, fade_from_{};
-  RainbowConfig rainbow_{};
-  RainbowPhase rainbow_phase_{};
   uint32_t last_{0}, fade_started_{0}, fade_duration_{0}, generation_{0};
   Source source_{Source::MANUAL};
   bool initialized_{false}, dither_{false};

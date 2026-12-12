@@ -10,7 +10,7 @@ esphome:
   name_add_mac_suffix: true
   project:
     name: vevsvevs.action-wall-washer
-    version: "1.0.3"
+    version: "1.0.4"
   min_version: 2026.11.1
   loop_interval: 2ms
   on_boot:
@@ -160,14 +160,12 @@ light:
           lambda: |-
             // The compositor takes over only while a UDP source is active.
             (void) initial_run;
-      - ww_rainbow:
+      - addressable_rainbow:
           name: "Rainbow"
-          output_id: normal_pixels
           speed: 10
           width: 3
-      - ww_rainbow:
+      - addressable_rainbow:
           name: "Rainbow fast"
-          output_id: normal_pixels
           speed: 40
           width: 3
       - addressable_color_wipe:
