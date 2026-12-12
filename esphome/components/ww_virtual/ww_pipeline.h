@@ -123,30 +123,61 @@ class TargetPipeline {
   bool initialized_{false}, dither_{false};
 };
 
-// The output task owns the error accumulator. It advances every output step
-// even if preparation has not published a new target since the previous step.
+// Wall Washer 2.16's temporal dither, adapted from Q8.8 to quarters of an
+// RGB code. The writer accounts for the time since its previous output step.
+// Fadecandy residual feedback attribution is in THIRD-PARTY-NOTICES.txt.
 class OutputDither {
  public:
-  Frame next(const PreparedFrame &target) {
+  Frame next(const PreparedFrame &target, uint32_t elapsed_us, uint32_t period_us) {
     if (generation_ != target.generation) {
       reset_error();
       generation_ = target.generation;
     }
     Frame frame{};
-    for (size_t i = 0; i < frame.size(); ++i) {
-      float value = target.levels[i];
-      if (target.dither) value += errors_[i];
-      const auto code = static_cast<uint8_t>(std::clamp(static_cast<int>(value + 0.5f), 0, 255));
-      frame[i] = code;
-      if (target.dither) errors_[i] = value - code;
+    if (!target.dither) {
+      for (size_t i = 0; i < frame.size(); ++i)
+        frame[i] = static_cast<uint8_t>(target.levels[i] + 0.5f);
+      return frame;
     }
+
+    constexpr int32_t MAX_HOLD_US = 10000;
+    constexpr int32_t MAX_ERROR = 4 * MAX_HOLD_US;
+    const int32_t estimate_us = std::clamp<uint32_t>(std::max(elapsed_us, period_us), 1U, MAX_HOLD_US);
+    const int32_t phase_us = std::clamp<uint32_t>(period_us, 1U, MAX_HOLD_US);
+    for (size_t i = 0; i < frame.size(); ++i) {
+      const auto quarters = static_cast<uint16_t>(target.levels[i] * 4.0f + 0.5f);
+      const int base = quarters / 4U;
+      const int fraction = quarters % 4U;
+      if (fraction == 0) {
+        frame[i] = static_cast<uint8_t>(base);
+        errors_[i] = 0;
+      } else {
+        const int residual = previous_targets_[i] - previous_outputs_[i] * 4;
+        int64_t accumulated = errors_[i] + int64_t(residual) * elapsed_us;
+        // Bias the first light or dark pulse when leaving either endpoint
+        // of the 0–1 interval, by a quarter code for one nominal slot.
+        if (base == 0 && (previous_targets_[i] == 0 || previous_targets_[i] == 4))
+          accumulated += previous_targets_[i] == 0 ? phase_us : -phase_us;
+        errors_[i] = static_cast<int32_t>(std::clamp<int64_t>(accumulated, -MAX_ERROR, MAX_ERROR));
+        const int32_t distance = (fraction - 2) * estimate_us + errors_[i];
+        frame[i] = static_cast<uint8_t>(base + (distance >= 0));
+      }
+      previous_targets_[i] = quarters;
+    }
+    previous_outputs_ = frame;
     return frame;
   }
 
-  void reset_error() { errors_.fill(0); }
+  void reset_error() {
+    errors_.fill(0);
+    previous_targets_.fill(0);
+    previous_outputs_.fill(0);
+  }
 
  private:
-  Levels errors_{};
+  std::array<int32_t, Frame{}.size()> errors_{};
+  std::array<uint16_t, Frame{}.size()> previous_targets_{};
+  Frame previous_outputs_{};
   uint32_t generation_{0};
 };
 

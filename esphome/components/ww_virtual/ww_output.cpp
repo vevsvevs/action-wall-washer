@@ -305,9 +305,9 @@ void StripOutput::run_() {
     // ulTaskNotifyTake clears accumulated notifications, so missed slots
     // never produce a burst of writes.
     const uint32_t now = wire_micros();
+    const uint32_t expected = timer_running_ ? period : fallback_ticks * tick_us;
+    const uint32_t gap = timed_step_seen ? now - previous_step : 0U;
     if (period) {
-      const uint32_t expected = timer_running_ ? period : fallback_ticks * tick_us;
-      const uint32_t gap = now - previous_step;
       const InterruptLock lock;
       ++steps_;
       if (timed_step_seen) {
@@ -317,7 +317,7 @@ void StripOutput::run_() {
       previous_step = now;
       timed_step_seen = true;
     }
-    const auto frame = dither.next(target);
+    const auto frame = dither.next(target, gap, expected);
     const bool refresh = target.on && now - wire_end >= 1000000U;
     if (valid && !refresh && frame == sent) continue;
 

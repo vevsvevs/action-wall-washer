@@ -8,7 +8,10 @@ using namespace esphome::ww_virtual;
 struct PipelineFixture {
   Frame next(const RenderInput &input, uint32_t now) {
     prepared = targets.next(input, now);
-    return output.next(prepared);
+    const uint32_t elapsed = initialized ? now - last : 0U;
+    last = now;
+    initialized = true;
+    return output.next(prepared, elapsed, 1250);
   }
 
   const Levels &levels() const { return prepared.levels; }
@@ -16,6 +19,8 @@ struct PipelineFixture {
   TargetPipeline targets;
   OutputDither output;
   PreparedFrame prepared;
+  uint32_t last{0};
+  bool initialized{false};
 };
 
 int main() {
@@ -148,8 +153,10 @@ int main() {
   input.target.fill(7.5f);
   fades.next(input, 99744);
   assert(fades.levels()[0] > 4.0f && fades.levels()[0] < 6.0f);
+  constexpr uint32_t settled_at = 99744U + 1680U * 1250U;
+  for (uint32_t t = 99744 + 1250; t < settled_at; t += 1250) fades.next(input, t);
   unsigned settled_sum = 0;
-  for (uint32_t t = 2200000; t < 2205000; t += 1250) settled_sum += fades.next(input, t)[0];
+  for (uint32_t t = settled_at; t < settled_at + 5000; t += 1250) settled_sum += fades.next(input, t)[0];
   assert(settled_sum == 30);
   input.source = Source::MANUAL;
   input.target.fill(0.0f);
@@ -163,8 +170,7 @@ int main() {
     assert(fades.next(input, t)[0] == 4);
   assert(fades.next(input, 2550000) == Frame{});
 
-  // The writer can keep dithering the same snapshot independently of the
-  // producer. Values below a quarter still contribute to the average.
+  // The writer can keep dithering a snapshot at the nearest quarter code.
   TargetPipeline targets;
   OutputDither output;
   input.source = Source::UDP;
@@ -173,21 +179,48 @@ int main() {
   const auto prepared = targets.next(input, 0);
   sums = {};
   for (unsigned step = 0; step < 800; ++step) {
-    const auto frame = output.next(prepared);
+    const auto frame = output.next(prepared, step == 0 ? 0U : 1250U, 1250);
     for (size_t i = 0; i < frame.size(); ++i) sums[i] += frame[i];
   }
-  assert(sums[0] == 96 && sums[1] == 104 && sums[2] == 300);
+  assert(sums[0] == 0 && sums[1] == 200 && sums[2] == 400);
   for (size_t i = 0; i < sums.size(); ++i)
-    assert(std::abs(float(sums[i]) - prepared.levels[i] * 800.0f) <= 1.0f);
+    assert(sums[i] == 200U * static_cast<unsigned>(prepared.levels[i] * 4.0f + 0.5f));
 
   // Even if the writer misses the intervening off snapshot, it must start
   // a fresh error sequence when a new source generation reaches it.
   output.reset_error();
-  assert(output.next(prepared)[7] == 0);
+  assert(output.next(prepared, 0, 1250)[7] == 1);
+  assert(output.next(prepared, 1250, 1250)[7] == 0);
   input.power = 0.0f;
   targets.next(input, 1000000);
   input.power = 1.0f;
-  assert(output.next(targets.next(input, 1001250))[7] == 0);
+  assert(output.next(targets.next(input, 1001250), 1250, 1250)[7] == 1);
+
+  // Leaving black or code 1 uses the v2.16 quarter-slot bias in opposite
+  // directions. At the nearest quarter grid point, ties are rounded up.
+  OutputDither edges;
+  PreparedFrame edge{{0.0f, 1.0f}, 1, true, true};
+  assert(edges.next(edge, 0, 1250)[1] == 1);
+  edge.levels = {0.25f, 0.75f};
+  const auto first = edges.next(edge, 1250, 1250);
+  const auto second = edges.next(edge, 1250, 1250);
+  assert(first[0] == 1 && first[1] == 1);
+  assert(second[0] == 0 && second[1] == 0);
+
+  // A 1 ms / 3 ms cadence retains the target when weighted by time.
+  OutputDither weighted;
+  PreparedFrame half{{180.5f}, 1, true, true};
+  auto frame = weighted.next(half, 0, 1000);
+  uint32_t duration = 0, energy = 0;
+  for (unsigned step = 0; step < 4000; ++step) {
+    const uint32_t elapsed = step % 2 ? 1000U : 3000U;
+    duration += elapsed;
+    energy += frame[0] * elapsed;
+    frame = weighted.next(half, elapsed, 1000);
+  }
+  assert(std::abs(double(energy) / duration - 180.5) < 0.001);
+  const auto after_pause = weighted.next(half, 0xffffffffU, 1000);
+  assert(after_pause[0] == 180 || after_pause[0] == 181);
 
   TouchGestures touch;
   auto event = [&](uint32_t t, bool press, bool on = true) { return touch.update(t, press, on); };
