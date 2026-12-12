@@ -205,60 +205,64 @@ int main() {
   const auto rainbow_start = rainbow_zones(0);
   assert(rainbow_start[0] == 255.0f && rainbow_start[1] == 0.0f && rainbow_start[2] == 0.0f);
   assert(rainbow_start[4] == 127.5f && rainbow_start[7] == 255.0f);
-  assert(rainbow_zones(4000)[1] == 255.0f);
-  assert(rainbow_zones(24000) == rainbow_start);
+  const auto rainbow_half = rainbow_zones(RAINBOW_PERIOD_MS / 2);
+  assert(rainbow_half[0] == 0.0f && rainbow_half[1] == 255.0f && rainbow_half[2] == 255.0f);
+  assert(rainbow_zones(RAINBOW_PERIOD_MS) == rainbow_start);
 
   TouchGestures touch;
   auto event = [&](uint32_t t, bool press, bool on = true) { return touch.update(t, press, on); };
   assert(event(100, true, false) == TouchAction::NONE);
   assert(event(170, false, false) == TouchAction::ON);
 
-  // A single short tap while on has no action. The next press after the
-  // double-tap window starts a new gesture.
+  // A single tap changes the shade only after the double-tap window.
   assert(event(500, true) == TouchAction::NONE);
   assert(event(570, false) == TouchAction::NONE);
-  assert(event(890, false) == TouchAction::NONE);
+  assert(event(889, false) == TouchAction::NONE);
+  assert(event(890, false) == TouchAction::NEXT_SHADE);
   assert(event(900, true) == TouchAction::NONE);
   assert(event(960, false) == TouchAction::NONE);
   assert(event(1090, true) == TouchAction::NONE);
-  assert(event(1160, false) == TouchAction::NEXT_SHADE);
-  assert(event(1490, false) == TouchAction::NONE);
+  assert(event(1160, false) == TouchAction::OFF);
+  assert(event(1490, false, false) == TouchAction::NONE);
 
-  // The same tap-and-hold gesture alternates direction after each start.
+  // A bare hold alternates direction after each start.
   assert(event(1600, true) == TouchAction::NONE);
-  assert(event(1660, false) == TouchAction::NONE);
-  assert(event(1740, true) == TouchAction::NONE);
-  assert(event(2089, true) == TouchAction::NONE);
-  assert(event(2090, true) == TouchAction::RAMP_UP);
-  assert(event(2700, true) == TouchAction::NONE);
-  assert(event(2800, false) == TouchAction::RAMP_END);
-  assert(event(2900, true) == TouchAction::NONE);
-  assert(event(2960, false) == TouchAction::NONE);
-  assert(event(3040, true) == TouchAction::NONE);
-  assert(event(3390, true) == TouchAction::RAMP_DOWN);
+  assert(event(1949, true) == TouchAction::NONE);
+  assert(event(1950, true) == TouchAction::RAMP_UP);
+  assert(event(2000, true) == TouchAction::NONE);
+  assert(event(2100, false) == TouchAction::RAMP_END);
+  assert(event(3000, true) == TouchAction::NONE);
+  assert(event(3350, true) == TouchAction::RAMP_DOWN);
   assert(event(3500, false) == TouchAction::RAMP_END);
 
-  // A bare hold turns off once. Holding an already-off light never starts it.
+  // Holding a second press uses the ramp and consumes the pending tap.
   assert(event(3800, true) == TouchAction::NONE);
-  assert(event(4599, true) == TouchAction::NONE);
-  assert(event(4600, true) == TouchAction::OFF);
-  assert(event(4700, true, false) == TouchAction::NONE);
-  assert(event(4750, false, false) == TouchAction::NONE);
+  assert(event(3860, false) == TouchAction::NONE);
+  assert(event(3970, true) == TouchAction::NONE);
+  assert(event(4320, true) == TouchAction::RAMP_UP);
+  assert(event(4380, true, false) == TouchAction::RAMP_END);
+  assert(event(4500, false, false) == TouchAction::NONE);
+
+  // Holding an off light consumes the press. A short tap still turns it on.
   assert(event(5000, true, false) == TouchAction::NONE);
-  assert(event(5800, true, false) == TouchAction::NONE);
+  assert(event(5350, true, false) == TouchAction::NONE);
   assert(event(6000, false, false) == TouchAction::NONE);
   assert(event(6100, true, false) == TouchAction::NONE);
   assert(event(6170, false, false) == TouchAction::ON);
-  assert(event(6250, true) == TouchAction::NONE);
-  assert(event(6300, false) == TouchAction::NONE);
-  assert(event(6400, true) == TouchAction::NONE);
-  assert(event(6750, true) == TouchAction::RAMP_UP);
-  assert(event(6800, true, false) == TouchAction::RAMP_END);
-  assert(event(6850, false, false) == TouchAction::NONE);
+
+  // A press at the end of the window dispatches the previous shade and
+  // starts a new gesture instead of pairing with the previous tap.
+  assert(event(6300, true) == TouchAction::NONE);
+  assert(event(6350, false) == TouchAction::NONE);
+  assert(event(6670, true) == TouchAction::NEXT_SHADE);
+  assert(event(7020, true) == TouchAction::RAMP_DOWN);
+  assert(event(7050, false) == TouchAction::RAMP_END);
 
   TouchGestures wrap;
-  assert(wrap.update(0xffffff00U, true, true) == TouchAction::NONE);
-  assert(wrap.update(544, false, true) == TouchAction::OFF);
+  assert(wrap.update(0xfffffec0U, true, true) == TouchAction::NONE);
+  assert(wrap.update(0xffffff00U, false, true) == TouchAction::NONE);
+  assert(wrap.update(63, false, true) == TouchAction::NONE);
+  assert(wrap.update(64, false, true) == TouchAction::NEXT_SHADE);
 
   TouchRamp ramp;
   ramp.start(1000, 0.3f, true, false);

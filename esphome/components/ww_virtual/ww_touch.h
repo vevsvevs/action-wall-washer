@@ -10,21 +10,21 @@ enum class TouchAction { NONE, ON, OFF, RAMP_UP, RAMP_DOWN, RAMP_END, NEXT_SHADE
 
 class TouchGestures {
  public:
-  static constexpr uint32_t HOLD_MS = 800;
   static constexpr uint32_t RAMP_HOLD_MS = 350;
   static constexpr uint32_t MULTI_TAP_GAP_MS = 320;
 
   TouchAction update(uint32_t now, bool pressed, bool light_on) {
-    if (!light_on || (waiting_for_second_ && now - released_at_ >= MULTI_TAP_GAP_MS))
-      waiting_for_second_ = false;
+    if (!light_on) waiting_for_second_ = false;
     if (state_ == Press::RELEASED) {
+      const bool single = waiting_for_second_ && now - released_at_ >= MULTI_TAP_GAP_MS;
+      if (single) waiting_for_second_ = false;
       if (pressed) {
         state_ = waiting_for_second_ ? Press::SECOND : Press::FIRST;
         waiting_for_second_ = false;
         pressed_at_ = now;
         began_on_ = light_on;
       }
-      return TouchAction::NONE;
+      return single ? TouchAction::NEXT_SHADE : TouchAction::NONE;
     }
 
     if (state_ == Press::CONSUMED) {
@@ -43,21 +43,20 @@ class TouchGestures {
 
     const uint32_t held = now - pressed_at_;
     const bool second = state_ == Press::SECOND;
-    if (second && held >= RAMP_HOLD_MS) {
-      state_ = pressed ? Press::RAMP : Press::RELEASED;
-      if (!pressed) return TouchAction::NONE;
+    if (held >= RAMP_HOLD_MS) {
+      if (!pressed || !began_on_) {
+        state_ = pressed ? Press::CONSUMED : Press::RELEASED;
+        return TouchAction::NONE;
+      }
+      state_ = Press::RAMP;
       const auto action = next_ramp_up_ ? TouchAction::RAMP_UP : TouchAction::RAMP_DOWN;
       next_ramp_up_ = !next_ramp_up_;
       return action;
     }
-    if (!second && held >= HOLD_MS) {
-      state_ = pressed ? Press::CONSUMED : Press::RELEASED;
-      return began_on_ ? TouchAction::OFF : TouchAction::NONE;
-    }
     if (pressed) return TouchAction::NONE;
     state_ = Press::RELEASED;
     if (!began_on_) return light_on ? TouchAction::NONE : TouchAction::ON;
-    if (second) return TouchAction::NEXT_SHADE;
+    if (second) return TouchAction::OFF;
     released_at_ = now;
     waiting_for_second_ = true;
     return TouchAction::NONE;

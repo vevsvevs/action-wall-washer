@@ -4,6 +4,10 @@
 
 namespace esphome::ww_virtual {
 
+// ESPHome's standard Rainbow speed of 10 completes a 65535-unit hue
+// cycle in 6553.5 ms. Round to the effect clock's millisecond resolution.
+inline constexpr uint32_t RAINBOW_PERIOD_MS = 6554;
+
 // Wall Washer 2.16's curve stretches the first code of an emerging channel.
 // Apply it before overall brightness so the effect has the same color path.
 inline float low_toe(float value) {
@@ -24,7 +28,7 @@ inline Levels rainbow_zones(uint32_t elapsed_ms) {
       {255.0f, 0.0f, 0.0f}, {255.0f, 255.0f, 0.0f}, {0.0f, 255.0f, 0.0f},
       {0.0f, 255.0f, 255.0f}, {0.0f, 0.0f, 255.0f}, {255.0f, 0.0f, 255.0f},
   }};
-  const float start = float(elapsed_ms % 24000U) / 4000.0f;
+  const float start = float(elapsed_ms % RAINBOW_PERIOD_MS) * (6.0f / float(RAINBOW_PERIOD_MS));
   Levels result{};
   for (size_t zone = 0; zone < ZONE_COUNT; ++zone) {
     const float phase = start + float(zone) * 0.5f;
