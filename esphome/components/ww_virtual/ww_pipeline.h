@@ -84,6 +84,7 @@ class RenderPipeline {
     }
     const auto elapsed = now - last_;
     const bool udp = input.source == Source::UDP;
+    const bool effect = input.source == Source::EFFECT;
     const float alpha = !udp || !initialized_ || source_changed || input.filter_us == 0
                             ? 1.0f
                             : 1.0f - std::exp(-float(elapsed) / float(input.filter_us));
@@ -100,7 +101,7 @@ class RenderPipeline {
 
     // UDP RAW and art effects stay dithered. Manual colors settle to
     // stable codes once the transition or touch adjustment ends.
-    const bool dither = udp || input.source == Source::EFFECT || input.transitioning || fade_duration_ != 0;
+    const bool dither = udp || effect || input.transitioning;
     if (!dither) errors_.fill(0);
     Frame frame{};
     for (size_t i = 0; i < frame.size(); ++i) {

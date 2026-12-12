@@ -50,8 +50,8 @@ int main() {
   input.power = 0.0f;
   assert(fixed.next(input, 16250) == Frame{});
 
-  // Effects bypass the UDP time constant, retain raw RGB, and dither
-  // brightness-scaled animation frames even after ESPHome's transition ends.
+  // Effects retain raw RGB and dither brightness-scaled animation frames
+  // even after ESPHome's transition ends.
   RenderPipeline effect;
   input.source = Source::EFFECT;
   input.power = 1.0f;
@@ -63,13 +63,23 @@ int main() {
     for (size_t i = 0; i < frame.size(); ++i) sums[i] += frame[i];
   }
   for (size_t i = 0; i < sums.size(); ++i) assert(sums[i] == input.target[i]);
-  input.target[0] = 32;
-  assert(effect.next(input, 5000)[0] == 8);
+
+  // Like the Box, effects use the latest RGB in each zone. UDP smoothing
+  // has no effect on a native animation.
+  input.filter_us = 500000;
+  input.gain = 1.0f;
+  input.target = {0, 0, 0, 0, 80, 0, 0, 0, 200};
+  assert((effect.next(input, 5000) == Frame{0, 0, 0, 0, 80, 0, 0, 0, 200}));
+  input.target = {200, 0, 0, 0, 80, 0, 0, 0, 0};
+  assert((effect.next(input, 6250) == Frame{200, 0, 0, 0, 80, 0, 0, 0, 0}));
+  input.gain = 0.5f;
+  assert((effect.next(input, 7500) == Frame{100, 0, 0, 0, 40, 0, 0, 0, 0}));
 
   // The UDP response depends on elapsed time and is source-local.
   RenderPipeline regular, jittered;
   input.source = Source::UDP;
   input.gain = 1.0f;
+  input.filter_us = 100000;
   input.target.fill(0.0f);
   regular.next(input, 0);
   jittered.next(input, 0);
@@ -132,8 +142,12 @@ int main() {
   input.target.fill(0.0f);
   fades.next(input, 2300000);
   assert(fades.levels()[0] == 7.5f);
-  fades.next(input, 2425000);
+  assert(fades.next(input, 2425000)[0] == 4);
   assert(fades.levels()[0] == 3.75f);
+  // Returning from UDP to a steady manual state interpolates the color
+  // and rounds each result. A manual LightState transition can still dither.
+  for (uint32_t t : {2425000U, 2426250U, 2427500U, 2428750U})
+    assert(fades.next(input, t)[0] == 4);
   assert(fades.next(input, 2550000) == Frame{});
 
   TouchGestures touch;

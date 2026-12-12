@@ -2,6 +2,7 @@
 
 // Worker, timer and clock handling adapted from matiserv's Sync Box
 // (MIT; see LICENSE-HDMI-BOX). SPI symbols match ESPHome's BK7238 driver.
+#include "esphome/core/application.h"
 #include "esphome/core/hal.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
@@ -43,6 +44,9 @@ void write_reg(uint32_t addr, uint32_t value) { *reinterpret_cast<volatile uint3
 void notify_timer(UINT8) {
   BaseType_t wake = pdFALSE;
   if (worker_task) vTaskNotifyGiveFromISR(worker_task, &wake);
+  // Match Sync Box: use the same tick for strip output and for producing
+  // fresh ESPHome effect and transition values.
+  App.wake_loop_isrsafe(&wake);
   if (wake != pdFALSE) ::vTaskSwitchContext();
 }
 
@@ -205,15 +209,21 @@ void StripOutput::configure_timer_(uint32_t period) {
   constexpr uint32_t busy_or_prescaled =
       (1U << TIMER) | (TIMERCTLA_CLKDIV_MASK << TIMERCTLA_CLKDIV_POSI);
   if (period != 0 && (REG_READ(TIMER0_2_CTL) & busy_or_prescaled) == 0) {
-    timer_param_t config{};
-    config.channel = TIMER;
-    config.div = 1;
-    config.period = period;
-    config.t_Int_Handler = notify_timer;
-    timer_running_ = bk_timer_ctrl(CMD_TIMER_INIT_PARAM_US, &config) == BK_TIMER_SUCCESS;
-    if (timer_running_) {
+    if (timer_initialized_) {
+      // The SDK initializer rewrites the shared timer control register,
+      // including pending interrupts. Keep its callback and update only timer 1.
+      write_reg(REG_TIMERCTLA_PERIOD_ADDR(TIMER), period * 26U);
+    } else {
+      timer_param_t config{};
+      config.channel = TIMER;
+      config.div = 1;
+      config.period = period;
+      config.t_Int_Handler = notify_timer;
+      timer_initialized_ = bk_timer_ctrl(CMD_TIMER_INIT_PARAM_US, &config) == BK_TIMER_SUCCESS;
+    }
+    if (timer_initialized_) {
       uint32_t channel = TIMER;
-      bk_timer_ctrl(CMD_TIMER_UNIT_ENABLE, &channel);
+      timer_running_ = bk_timer_ctrl(CMD_TIMER_UNIT_ENABLE, &channel) == BK_TIMER_SUCCESS;
     }
   }
 #endif
@@ -223,57 +233,66 @@ void StripOutput::configure_timer_(uint32_t period) {
 void StripOutput::submit(const RenderInput &input, uint16_t hz, bool timed) {
   if (!ready_) return;
   const uint32_t period = timed ? period_for_rate(hz) : 0U;
-  bool changed;
+  bool wake;
   {
     const InterruptLock lock;
-    changed = !(pending_ == input);
+    const bool changed = !(pending_ == input);
     if (changed) pending_ = input;
+    wake = period != requested_period_ || (period == 0 && changed);
+    requested_period_ = period;
   }
-  if (period != period_) {
-    configure_timer_(period);
-    xTaskNotifyGive(worker_task);
-  } else if (period == 0 && changed) {
-    xTaskNotifyGive(worker_task);
-  }
+  if (wake) xTaskNotifyGive(worker_task);
 }
 
 void StripOutput::run_() {
   Frame sent{};
   RenderPipeline pipeline;
-  bool valid = false, wire_started = false;
-  uint32_t previous_start = 0, wire_end = 0;
+  bool valid = false, wire_started = false, timed_step_seen = false;
+  uint32_t previous_step = 0, wire_end = 0;
   TickType_t wait = pdMS_TO_TICKS(1000);
   while (true) {
     ulTaskNotifyTake(pdTRUE, wait);
     RenderInput input;
     uint32_t period;
-    bool timer_running;
     {
       const InterruptLock lock;
       input = pending_;
-      period = period_;
-      timer_running = timer_running_;
+      period = requested_period_;
     }
-    if (timer_running || !period) {
+    if (period != period_) {
+      configure_timer_(period);
+      timed_step_seen = false;
+    }
+    constexpr uint32_t tick_us = portTICK_PERIOD_MS * 1000U;
+    const uint32_t fallback_ticks = (period + tick_us - 1U) / tick_us;
+    if (timer_running_ || !period) {
       wait = pdMS_TO_TICKS(1000);
     } else {
-      constexpr uint32_t tick_us = portTICK_PERIOD_MS * 1000U;
-      wait = (period + tick_us - 1U) / tick_us;
+      wait = fallback_ticks;
     }
 
-    // One output per wake. Never replay missed timer notifications.
+    // ulTaskNotifyTake clears accumulated notifications. Render the latest
+    // input once, even if a late transfer left a shorter gap to this wake.
     const uint32_t now = wire_micros();
-    const uint32_t gap = now - previous_start;
-    if (period && wire_started && gap < period * 3U / 4U &&
-        now - wire_end < 1000000U)
-      continue;
+    if (period) {
+      const uint32_t expected = timer_running_ ? period : fallback_ticks * tick_us;
+      const uint32_t gap = now - previous_step;
+      const InterruptLock lock;
+      ++steps_;
+      if (timed_step_seen) {
+        max_step_gap_us_ = std::max(max_step_gap_us_, gap);
+        if (gap > expected + expected / 2U) ++late_steps_;
+      }
+      previous_step = now;
+      timed_step_seen = true;
+    }
     const auto frame = pipeline.next(input, now);
     const bool refresh = input.power > 0.0f && now - wire_end >= 1000000U;
     if (valid && !refresh && frame == sent) continue;
 
-    if (wire_started && now - wire_end < RESET_US)
-      delayMicroseconds(RESET_US - (now - wire_end));
-    previous_start = wire_micros();
+    const uint32_t since_wire = wire_micros() - wire_end;
+    if (wire_started && since_wire < RESET_US)
+      delayMicroseconds(RESET_US - since_wire);
     wire_started = true;
     const bool was_dma = dma_ready;
     valid = send_frame(frame);
@@ -282,7 +301,6 @@ void StripOutput::run_() {
       const InterruptLock lock;
       if (valid) ++frames_;
       if (!valid || (was_dma && !dma_ready)) ++faults_;
-      if (period && gap <= 1000000U) max_gap_us_ = std::max(max_gap_us_, gap);
     }
     if (valid)
       sent = frame;
@@ -293,20 +311,23 @@ void StripOutput::run_() {
 
 void StripOutput::log_stats(uint32_t now) {
   if (!ready_ || now - stats_ms_ < 30000U) return;
-  uint32_t frames, faults, longest, period;
+  uint32_t frames, faults, steps, late, longest, period;
   bool timer;
   {
     const InterruptLock lock;
     frames = frames_;
     faults = faults_;
-    longest = max_gap_us_;
+    steps = steps_;
+    late = late_steps_;
+    longest = max_step_gap_us_;
     period = period_;
     timer = timer_running_;
-    frames_ = faults_ = max_gap_us_ = 0;
+    frames_ = faults_ = steps_ = late_steps_ = max_step_gap_us_ = 0;
   }
-  ESP_LOGI(TAG, "tx/s=%.1f period_us=%u clock=%s max_gap_us=%u faults=%u",
-           frames * 1000.0f / float(now - stats_ms_), unsigned(period),
-           !period ? "idle" : timer ? "timer" : "RTOS", unsigned(longest), unsigned(faults));
+  const float seconds = float(now - stats_ms_) / 1000.0f;
+  ESP_LOGI(TAG, "steps/s=%.1f tx/s=%.1f period_us=%u clock=%s max_step_gap_us=%u late_steps=%u faults=%u",
+           steps / seconds, frames / seconds, unsigned(period), !period ? "idle" : timer ? "timer" : "RTOS",
+           unsigned(longest), unsigned(late), unsigned(faults));
   stats_ms_ = now;
 }
 
