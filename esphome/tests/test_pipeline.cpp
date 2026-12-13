@@ -24,77 +24,55 @@ void test_manual_light() {
   const auto &warm = MANUAL_SHADES[0];
   assert(manual_levels(warm, 0) == Levels{});
   assert(manual_levels({0, 0, 0}, 1) == Levels{});
-  assert((manual_levels(warm, MIN_TOUCH_BRIGHTNESS) == Levels{0, 0, 0, 10, 1, 0, 0, 0, 0}));
-  assert((manual_levels(warm, 0.20f) == Levels{0, 0, 0, 63, 6, 0, 0, 0, 0}));
-  assert((manual_levels(warm, 0.25f) == Levels{21, 2, 0, 63, 6, 0, 0, 0, 0}));
-  assert((manual_levels(warm, 0.50f) == Levels{98, 9, 0, 98, 10, 0, 39, 4, 0}));
-  assert((manual_levels(warm, 0.55f) == Levels{91, 9, 0, 92, 9, 1, 91, 9, 0}));
-  assert((manual_levels(MANUAL_SHADES[1], 0.45f) == Levels{99, 35, 2, 99, 34, 2, 0, 0, 0}));
-  assert(manual_levels({1, 89.0f / 255, 13.0f / 255}, 0.45f) == manual_levels(MANUAL_SHADES[1], 0.45f));
-  assert((manual_levels(MANUAL_SHADES[2], 0.45f) == Levels{99, 59, 22, 99, 58, 22, 0, 0, 0}));
+  assert((manual_levels(warm, MIN_TOUCH_BRIGHTNESS) == Levels{0, 0, 0, 85, 85, 85, 0, 0, 0}));
+  assert((manual_levels(warm, SECOND_ZONE) == Levels{0, 0, 0, 255, 119, 88, 0, 0, 0}));
+  assert((manual_levels(warm, 0.5f) == Levels{191, 106, 87, 192, 107, 87, 0, 0, 0}));
+  assert((manual_levels(warm, THIRD_ZONE) == Levels{255, 119, 88, 255, 119, 88, 0, 0, 0}));
+  assert((manual_levels(warm, 1) == Levels{255, 119, 88, 255, 119, 88, 255, 119, 88}));
   assert((manual_levels({0, 1, 0}, 1) == Levels{0, 255, 0, 0, 255, 0, 0, 255, 0}));
-  assert((manual_levels({0, 0, 1}, 0.01f) == Levels{0, 0, 0, 0, 0, 11, 0, 0, 0}));
+  assert((manual_levels({0, 0, 1}, 0.0001f) == Levels{0, 0, 0, 0, 0, 85, 0, 0, 0}));
   assert(manual_levels({0.5f, 0.1f, 0.0075f}, 0.4f) == manual_levels(warm, 0.2f));
-  assert(manual_levels({1, 0.2f, 4.0f / 255}, 0.45f) == manual_levels(warm, 0.45f));
-  assert(manual_levels(warm, 0.75f, true)[2] > 0.0f);
 
   for (const auto &rgb : MANUAL_SHADES) {
     PipelineFixture fixture;
     RenderInput input;
     input.power = 1;
     std::array<int, 3> prev{};
-    Frame previous{};
     for (int step = 1; step <= 10000; ++step) {
       const float level = step / 10000.0f;
+      const int active = step <= 3333 ? 1 : step <= 6666 ? 2 : 3;
       input.target = manual_levels(rgb, level);
       const auto frame = fixture.next(input, step * 1250);
-      assert(!fixture.prepared.dither);
-      assert(frame[3] >= 10);
-      // The first nonzero code appears just past each ramp's start.
-      if (step <= 2000) assert(frame[0] == 0);
-      if (step >= 2020) assert(frame[0] > 0);
-      if (step <= 4500) assert(frame[6] == 0);
-      if (step >= 4510) assert(frame[6] > 0);
-      if (step == 2500) assert(frame[0] == 21 && frame[3] == 63);
-      if (step == 5000) assert(frame[6] == 39 && frame[3] == 98);
+      assert((frame[0] != 0) == (active >= 2));
+      assert(frame[3] >= MANUAL_CHANNEL_MIN);
+      assert((frame[6] != 0) == (active == 3));
 
       std::array<int, 3> sum{};
-      for (size_t i = 0; i < frame.size(); ++i) {
-        assert(input.target[i] == frame[i]);
-        if (step > 1) assert(std::abs(int(frame[i]) - previous[i]) <= 1);
-        sum[i % 3] += frame[i];
+      for (size_t z = 0; z < ZONE_COUNT; ++z) {
+        const bool lit = frame[z * 3] != 0;
+        for (size_t c = 0; c < 3; ++c) {
+          const int value = frame[z * 3 + c];
+          assert(input.target[z * 3 + c] == value);
+          if (lit) {
+            assert(value >= MANUAL_CHANNEL_MIN);
+            assert(std::abs(value - frame[3 + c]) <= 1);
+          } else {
+            assert(value == 0);
+          }
+          sum[c] += value;
+        }
       }
-      for (size_t c = 0; c < 3; ++c) {
-        assert(sum[c] >= prev[c]);
-        if (step > 1) assert(sum[c] - prev[c] <= 1);
-      }
-      if (rgb == warm) {
-        if (step <= 5000) assert(sum[2] == 0);
-        if (step <= 5500) assert(std::abs(sum[1] - sum[0] * 0.10f) < 0.56f);
-      }
-      if (step < 5500) {
-        input.transitioning = true;
-        input.target = manual_levels(rgb, level, true);
-        for (int i = 0; i < 4; ++i) assert(fixture.next(input, step * 1250 + i + 1) == frame);
-        input.transitioning = false;
-      }
-      previous = frame;
+      for (size_t c = 0; c < 3; ++c) assert(sum[c] >= prev[c]);
+      if (step > 1) assert(sum[0] - prev[0] <= 1);
       prev = sum;
-    }
-    for (size_t c = 0; c < 3; ++c) assert(prev[c] == 3 * static_cast<int>(rgb[c] * 255 + 0.5f));
 
-    // Walk back down through the fractional-to-integer boundary with the
-    // dither accumulator live, just as on a continuous touch adjustment.
-    input.transitioning = true;
-    for (int step = 10000; step > 0; --step) {
-      const float level = step / 10000.0f;
-      input.target = manual_levels(rgb, level, true);
-      const auto frame = fixture.next(input, (20001 - step) * 1250);
-      if (step < 5500) {
-        const auto stable = manual_levels(rgb, level);
-        for (size_t i = 0; i < frame.size(); ++i) assert(frame[i] == stable[i]);
-      }
+      // Holding the sensor uses the same whole codes as a stationary slider.
+      input.transitioning = true;
+      for (int i = 0; i < 4; ++i) assert(fixture.next(input, step * 1250 + i + 1) == frame);
+      input.transitioning = false;
     }
+    for (size_t c = 0; c < 3; ++c)
+      assert(prev[c] == 3 * (MANUAL_CHANNEL_MIN + std::lround(rgb[c] * (255 - MANUAL_CHANNEL_MIN))));
   }
 }
 

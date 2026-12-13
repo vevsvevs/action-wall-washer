@@ -57,8 +57,10 @@ class VirtualOutput final : public light::AddressableLight {
         std::copy(pixels_.begin(), pixels_.end(), input.target.begin());
     } else {
       input.gain = 1.0f;
+      // Include the power transition before applying the manual code floor.
       input.target = manual_levels({v.get_red(), v.get_green(), v.get_blue()},
-                                   v.get_color_brightness() * brightness, input.transitioning);
+                                   v.get_color_brightness() * brightness * input.power);
+      input.power = input.power > 0.0f ? 1.0f : 0.0f;
     }
   }
 
