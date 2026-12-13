@@ -12,39 +12,54 @@ inline constexpr std::array<ManualColor, 3> MANUAL_SHADES{{
     {1.0f, 0.59f, 0.22f},
 }};
 
-// 34 is the first integer peak where the warm preset's blue (1.5%)
-// rounds to one. This is a digital threshold, pending optical calibration.
-inline constexpr int MANUAL_FLOOR = 34;
+inline constexpr float SECOND_ZONE = 0.20f;
+inline constexpr float THIRD_ZONE = 0.45f;
+inline constexpr float ZONE_FADE = 0.10f;
 
-inline Levels manual_levels(const ManualColor &rgb, float brightness) {
+inline Levels manual_levels(const ManualColor &rgb, float brightness, bool moving = false) {
   Levels levels{};
   const float peak = std::max({rgb[0], rgb[1], rgb[2]});
-  const float requested = peak * brightness * 255.0f;
-  if (!(requested > 0.0f)) return levels;
+  const float level = std::min(peak * brightness, 1.0f);
+  if (!(level > 0.0f)) return levels;
 
-  if (requested >= MANUAL_FLOOR) {
-    // Keep fractional levels for the normal ESPHome transition above the floor.
-    for (size_t c = 0; c < 3; ++c) {
-      const float level = std::max(1.0f, rgb[c] * brightness * 255.0f);
-      for (size_t z = 0; z < ZONE_COUNT; ++z) levels[z * 3 + c] = level;
-    }
-    return levels;
-  }
+  // One continuous budget for the whole strip. The linear part keeps the
+  // bottom of the slider responsive, even with integer output codes.
+  const float x = std::max(0.0f, level - MIN_TOUCH_BRIGHTNESS) / (1.0f - MIN_TOUCH_BRIGHTNESS);
+  constexpr float minimum = 10.0f;
+  const float total = minimum + (ZONE_COUNT * 255 - minimum) * x * (0.20f + 0.80f * x);
 
-  // Map the bottom of the slider to one through three zones' worth of
-  // light. Redistribute the same total when adding a zone, center first.
+  // Fade each new zone in at the expense of the already lit ones.
+  // The center stays on, followed by the first and then the last zone.
   constexpr std::array<size_t, ZONE_COUNT> order{1, 0, 2};
-  constexpr float start = MIN_TOUCH_BRIGHTNESS * 255.0f;
-  const float fraction = std::max(0.0f, requested - start) / (MANUAL_FLOOR - start);
-  const int total = MANUAL_FLOOR + static_cast<int>(fraction * (ZONE_COUNT - 1) * MANUAL_FLOOR + 0.5f);
-  const int active = total / MANUAL_FLOOR;
+  const int existing = level <= THIRD_ZONE ? 1 : 2;
+  const float start = existing == 1 ? SECOND_ZONE : THIRD_ZONE;
+  const float share = std::clamp((level - start) / ZONE_FADE, 0.0f, 1.0f) / (existing + 1);
+
   for (size_t c = 0; c < 3; ++c) {
-    const int base = std::max(1, static_cast<int>(rgb[c] / peak * MANUAL_FLOOR + 0.5f));
-    // Round once across the lit zones. Any extra codes stay on fixed
-    // pixels, so even a fractional brightness needs no temporal modulation.
-    const int sum = (base * total + MANUAL_FLOOR / 2) / MANUAL_FLOOR;
-    for (int i = 0; i < active; ++i)
-      levels[order[i] * 3 + c] = static_cast<float>(sum / active + (i < sum % active));
+    const float full = rgb[c] / peak * 255.0f;
+    float scale = total / 255.0f;
+    if (c == 2 && rgb[0] > 0.0f) {
+      // A single blue code overwhelms the warm mix at low light. Taper
+      // the correction to zero by B/R = 5%, including during color fades.
+      const float weak = std::clamp((0.05f - rgb[2] / rgb[0]) / 0.03f, 0.0f, 1.0f);
+      const float low = std::clamp((0.70f - level) / (0.70f - THIRD_ZONE), 0.0f, 1.0f);
+      scale *= 1.0f - weak * low;
+    }
+
+    if (moving && level >= THIRD_ZONE + ZONE_FADE) {
+      // Keep fractional ESPHome transitions once all three zones are even.
+      for (size_t z = 0; z < ZONE_COUNT; ++z) levels[z * 3 + c] = full * scale / ZONE_COUNT;
+      continue;
+    }
+
+    // Scale the full-brightness wire code, rounding only once across zones.
+    // Zero is valid, including for a pure color supplied by Home Assistant.
+    const int sum = static_cast<int>(std::round(full) * scale + 0.5f);
+    const int added = static_cast<int>(sum * share + 0.5f);
+    const int rest = sum - added;
+    for (int i = 0; i < existing; ++i)
+      levels[order[i] * 3 + c] = static_cast<float>(rest / existing + (i < rest % existing));
+    levels[order[existing] * 3 + c] = static_cast<float>(added);
   }
   return levels;
 }

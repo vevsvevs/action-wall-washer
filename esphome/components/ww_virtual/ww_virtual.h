@@ -57,7 +57,8 @@ class VirtualOutput final : public light::AddressableLight {
         std::copy(pixels_.begin(), pixels_.end(), input.target.begin());
     } else {
       input.gain = 1.0f;
-      input.target = manual_levels({v.get_red(), v.get_green(), v.get_blue()}, v.get_color_brightness() * brightness);
+      input.target = manual_levels({v.get_red(), v.get_green(), v.get_blue()},
+                                   v.get_color_brightness() * brightness, input.transitioning);
     }
   }
 
@@ -106,6 +107,7 @@ class Compositor {
 
     RenderInput input;
     input.power = light.current_values.get_state();
+    input.transitioning = light.is_transitioning() || adjusting;
     input.source_transition_us = transition_us;
     if (activity_.active()) {
       input.source = Source::UDP;
@@ -130,7 +132,6 @@ class Compositor {
     }
     if (fade_window_ && now - source_changed_ms_ > transition_us / 1000U + 12U)
       fade_window_ = false;
-    input.transitioning = light.is_transitioning() || adjusting;
     input.filter_us = std::isfinite(filter_ms) ? uint32_t(std::clamp(filter_ms, 0.0f, 500.0f)) * 1000U : 100000U;
     const bool timed = input.power > 0 && (input.source != Source::MANUAL || input.transitioning || fade_window_);
     wire_.submit(input, hz, timed);
