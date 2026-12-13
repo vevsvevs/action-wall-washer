@@ -24,9 +24,13 @@ void test_manual_light() {
   const auto &warm = MANUAL_SHADES[0];
   assert(manual_levels(warm, 0) == Levels{});
   assert(manual_levels({0, 0, 0}, 1) == Levels{});
-  assert((manual_levels(warm, MIN_TOUCH_BRIGHTNESS) == Levels{0, 0, 0, 10, 2, 0, 0, 0, 0}));
-  assert((manual_levels(warm, 0.20f) == Levels{0, 0, 0, 63, 13, 0, 0, 0, 0}));
-  assert((manual_levels(warm, 0.45f) == Levels{99, 20, 0, 99, 20, 0, 0, 0, 0}));
+  assert((manual_levels(warm, MIN_TOUCH_BRIGHTNESS) == Levels{0, 0, 0, 10, 1, 0, 0, 0, 0}));
+  assert((manual_levels(warm, 0.20f) == Levels{0, 0, 0, 63, 9, 0, 0, 0, 0}));
+  assert((manual_levels(warm, 0.25f) == Levels{21, 3, 0, 63, 9, 0, 0, 0, 0}));
+  assert((manual_levels(warm, 0.50f) == Levels{98, 19, 0, 98, 20, 0, 39, 8, 0}));
+  assert((manual_levels(warm, 0.55f) == Levels{91, 18, 0, 92, 19, 1, 91, 18, 0}));
+  assert((manual_levels(MANUAL_SHADES[1], 0.45f) == Levels{99, 35, 5, 99, 34, 5, 0, 0, 0}));
+  assert((manual_levels(MANUAL_SHADES[2], 0.45f) == Levels{99, 59, 22, 99, 58, 22, 0, 0, 0}));
   assert((manual_levels({0, 1, 0}, 1) == Levels{0, 255, 0, 0, 255, 0, 0, 255, 0}));
   assert((manual_levels({0, 0, 1}, 0.01f) == Levels{0, 0, 0, 0, 0, 11, 0, 0, 0}));
   assert(manual_levels({0.5f, 0.1f, 0.0075f}, 0.4f) == manual_levels(warm, 0.2f));
@@ -63,9 +67,9 @@ void test_manual_light() {
         assert(sum[c] >= prev[c]);
         if (step > 1) assert(sum[c] - prev[c] <= 1);
       }
-      if (rgb == warm && step <= 4500) {
-        assert(sum[2] == 0);
-        assert(std::abs(sum[1] - sum[0] * 0.2f) < 0.61f);
+      if (rgb == warm) {
+        if (step <= 5000) assert(sum[2] == 0);
+        if (step <= 3000) assert(std::abs(sum[1] - sum[0] * 0.14f) < 0.60f);
       }
       if (step < 5500) {
         input.transitioning = true;
