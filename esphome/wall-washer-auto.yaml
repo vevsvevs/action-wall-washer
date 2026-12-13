@@ -10,7 +10,7 @@ esphome:
   name_add_mac_suffix: true
   project:
     name: vevsvevs.action-wall-washer
-    version: "1.0.7"
+    version: "1.0.8"
   min_version: 2026.11.1
   loop_interval: 2ms
   on_boot:
@@ -56,11 +56,9 @@ esphome:
               }
               break;
             case TouchAction::NEXT_SHADE: {
-              static constexpr float shades[][3] = {{1.0f, 0.25f, 0.015f}, {1.0f, 0.40f, 0.06f},
-                                                     {1.0f, 0.59f, 0.22f}};
               static size_t next_shade = 0;
-              const auto &rgb = shades[next_shade];
-              next_shade = (next_shade + 1) % 3;
+              const auto &rgb = MANUAL_SHADES[next_shade];
+              next_shade = (next_shade + 1) % MANUAL_SHADES.size();
               light.set_default_transition_length(250);
               light.turn_on().set_effect("None").set_rgb(rgb[0], rgb[1], rgb[2])
                   .set_color_brightness(1.0f).perform();

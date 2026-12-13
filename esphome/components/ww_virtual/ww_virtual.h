@@ -7,6 +7,7 @@
 #include "esphome/core/hal.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
+#include "ww_manual.h"
 #include "ww_output.h"
 #include "ww_rainbow.h"
 #include "ww_touch.h"
@@ -55,12 +56,8 @@ class VirtualOutput final : public light::AddressableLight {
       else
         std::copy(pixels_.begin(), pixels_.end(), input.target.begin());
     } else {
-      input.gain = 255.0f * v.get_color_brightness() * brightness;
-      for (size_t i = 0; i < input.target.size(); i += 3) {
-        input.target[i] = v.get_red();
-        input.target[i + 1] = v.get_green();
-        input.target[i + 2] = v.get_blue();
-      }
+      input.gain = 1.0f;
+      input.target = manual_levels({v.get_red(), v.get_green(), v.get_blue()}, v.get_color_brightness() * brightness);
     }
   }
 

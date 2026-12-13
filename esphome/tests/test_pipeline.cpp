@@ -1,5 +1,6 @@
 #include <cassert>
 #include <iostream>
+#include "../components/ww_virtual/ww_manual.h"
 #include "../components/ww_virtual/ww_pipeline.h"
 #include "../components/ww_virtual/ww_rainbow.h"
 #include "../components/ww_virtual/ww_touch.h"
@@ -19,7 +20,61 @@ struct PipelineFixture {
   PreparedFrame prepared;
 };
 
+void test_manual_light() {
+  const auto &warm = MANUAL_SHADES[0];
+  assert(manual_levels(warm, 0) == Levels{});
+  assert(manual_levels({0, 0, 0}, 1) == Levels{});
+  assert((manual_levels(warm, MIN_TOUCH_BRIGHTNESS) == Levels{0, 0, 0, 34, 7, 1, 0, 0, 0}));
+  assert((manual_levels(MANUAL_SHADES[1], 1.0f / 255) == Levels{0, 0, 0, 34, 12, 2, 0, 0, 0}));
+  assert((manual_levels(MANUAL_SHADES[2], 1.0f / 255) == Levels{0, 0, 0, 34, 20, 7, 0, 0, 0}));
+  assert((manual_levels({0, 1, 0}, 1) == Levels{1, 255, 1, 1, 255, 1, 1, 255, 1}));
+
+  for (const auto &rgb : MANUAL_SHADES) {
+    PipelineFixture fixture;
+    RenderInput input;
+    input.power = 1;
+    std::array<int, 3> prev{};
+    int previous_active = 0;
+    for (int step = 1; step <= 10000; ++step) {
+      const float level = step / 10000.0f;
+      input.target = manual_levels(rgb, level);
+      const auto frame = fixture.next(input, step * 1250);
+      assert(!fixture.prepared.dither);
+      std::array<int, 3> sum{};
+      int active = 0;
+      for (size_t z = 0; z < ZONE_COUNT; ++z) {
+        const bool lit = frame[3 * z] != 0;
+        if (lit) ++active;
+        for (size_t c = 0; c < 3; ++c) {
+          const int value = frame[3 * z + c];
+          assert((value != 0) == lit);
+          sum[c] += value;
+        }
+      }
+      assert(frame[3] >= MANUAL_FLOOR);
+      assert(active >= previous_active && active <= previous_active + 1);
+      assert((frame[0] != 0) == (active >= 2));
+      assert((frame[6] != 0) == (active == 3));
+      for (size_t c = 0; c < 3; ++c) {
+        assert(sum[c] >= prev[c]);
+        if (previous_active && active != previous_active) assert(sum[c] - prev[c] <= 1);
+      }
+      if (level * 255 < MANUAL_FLOOR) {
+        // The same whole codes come out even while the touch ramp is moving.
+        input.transitioning = true;
+        for (int i = 0; i < 4; ++i) assert(fixture.next(input, step * 1250 + i + 1) == frame);
+        input.transitioning = false;
+      }
+      previous_active = active;
+      prev = sum;
+    }
+    assert(previous_active == 3);
+    for (size_t c = 0; c < 3; ++c) assert(prev[c] == 3 * static_cast<int>(rgb[c] * 255 + 0.5f));
+  }
+}
+
 int main() {
+  test_manual_light();
   UdpActivity signal;
   signal.packet(10);
   signal.expire(411, UDP_TIMEOUT_MS);
@@ -278,5 +333,5 @@ int main() {
   assert(ramp.level(9000) == MIN_TOUCH_BRIGHTNESS);
   assert(!ramp.moving(9000));
 
-  std::cout << "PASS: UDP acquisition, timing, filtering, dithering, touch combinations and brightness ramp\n";
+  std::cout << "PASS: manual zones, UDP acquisition, timing, filtering, dithering, touch combinations and brightness ramp\n";
 }
