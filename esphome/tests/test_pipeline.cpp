@@ -22,11 +22,14 @@ struct PipelineFixture {
 
 void test_manual_light() {
   const auto &warm = MANUAL_SHADES[0];
+  const auto &medium = MANUAL_SHADES[1];
   assert(manual_levels(warm, 0) == Levels{});
   assert(manual_levels({0, 0, 0}, 1) == Levels{});
   assert((manual_levels(warm, MIN_TOUCH_BRIGHTNESS) == Levels{0, 0, 0, 96, 30, 0, 0, 0, 0}));
-  assert((manual_levels(MANUAL_SHADES[1], MIN_TOUCH_BRIGHTNESS) == Levels{0, 0, 0, 57, 30, 0, 0, 0, 0}));
+  assert((manual_levels(medium, MIN_TOUCH_BRIGHTNESS) == Levels{0, 0, 0, 57, 30, 1, 0, 0, 0}));
   assert((manual_levels(MANUAL_SHADES[2], MIN_TOUCH_BRIGHTNESS) == Levels{0, 0, 0, 51, 41, 30, 0, 0, 0}));
+  assert((manual_levels(medium, 0.5f) == Levels{191, 101, 4, 192, 102, 5, 0, 0, 0}));
+  assert(manual_levels({1, 135.2f / 255.0f, 6.1f / 255.0f}, 0.5f) == manual_levels(medium, 0.5f));
   assert((manual_levels(warm, SECOND_ZONE) == Levels{0, 0, 0, 255, 80, 0, 0, 0, 0}));
   assert((manual_levels(warm, 0.5f) == Levels{191, 60, 0, 192, 60, 0, 0, 0, 0}));
   assert((manual_levels(warm, THIRD_ZONE) == Levels{255, 80, 0, 255, 80, 0, 0, 0, 0}));
@@ -58,7 +61,10 @@ void test_manual_light() {
           const int value = frame[z * 3 + c];
           assert(input.target[z * 3 + c] == value);
           if (lit && rgb[c] > 0) {
-            assert(value >= MANUAL_CHANNEL_MIN);
+            if (rgb == medium && c == 2)
+              assert(value >= 1 && value <= 6);
+            else
+              assert(value >= MANUAL_CHANNEL_MIN);
             assert(std::abs(value - frame[3 + c]) <= 1);
           } else {
             assert(value == 0);

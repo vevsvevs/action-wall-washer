@@ -6,9 +6,11 @@
 namespace esphome::ww_virtual {
 
 using ManualColor = std::array<float, 3>;
+inline constexpr int MEDIUM_GREEN = 135;
+inline constexpr int MEDIUM_BLUE = 6;
 inline constexpr std::array<ManualColor, 3> MANUAL_SHADES{{
     {1.0f, 80.0f / 255.0f, 0.0f},
-    {1.0f, 135.0f / 255.0f, 0.0f},
+    {1.0f, MEDIUM_GREEN / 255.0f, MEDIUM_BLUE / 255.0f},
     {1.0f, 205.0f / 255.0f, 150.0f / 255.0f},
 }};
 
@@ -23,12 +25,18 @@ inline Levels manual_levels(const ManualColor &rgb, float brightness) {
   if (!(level > 0.0f)) return levels;
 
   std::array<int, 3> full{};
+  for (size_t c = 0; c < rgb.size(); ++c)
+    full[c] = static_cast<int>(std::round(255.0f * rgb[c] / peak));
+
+  // Match the rounded preset so it also works with RGB stored by Home Assistant.
+  const bool medium = full == std::array<int, 3>{255, MEDIUM_GREEN, MEDIUM_BLUE};
   int weakest = 255;
-  for (size_t c = 0; c < rgb.size(); ++c) {
-    const int code = static_cast<int>(std::round(255.0f * rgb[c] / peak));
-    if (code < MANUAL_CHANNEL_MIN) continue;
-    full[c] = code;
-    weakest = std::min(weakest, code);
+  for (size_t c = 0; c < full.size(); ++c) {
+    if (medium && c == 2) continue;
+    if (full[c] < MANUAL_CHANNEL_MIN)
+      full[c] = 0;
+    else
+      weakest = std::min(weakest, full[c]);
   }
 
   // Keep the mix at the bottom of the slider. Cap the lift so a faint
@@ -48,7 +56,9 @@ inline Levels manual_levels(const ManualColor &rgb, float brightness) {
 
   for (size_t c = 0; c < rgb.size(); ++c) {
     if (full[c] == 0) continue;
-    const int sum = std::max(active * MANUAL_CHANNEL_MIN, static_cast<int>(std::round(full[c] * gain)));
+    // Keep the small blue contribution steady without lifting the whole mix.
+    const int floor = medium && c == 2 ? 1 : MANUAL_CHANNEL_MIN;
+    const int sum = std::max(active * floor, static_cast<int>(std::round(full[c] * gain)));
     for (int i = 0; i < active; ++i)
       levels[order[i] * 3 + c] = static_cast<float>(sum / active + (i < sum % active));
   }

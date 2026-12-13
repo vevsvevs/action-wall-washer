@@ -10,7 +10,7 @@ esphome:
   name_add_mac_suffix: true
   project:
     name: vevsvevs.action-wall-washer
-    version: "1.0.13"
+    version: "1.0.14"
   min_version: 2026.11.1
   loop_interval: 2ms
   on_boot:
