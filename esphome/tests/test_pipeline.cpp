@@ -24,14 +24,18 @@ void test_manual_light() {
   const auto &warm = MANUAL_SHADES[0];
   assert(manual_levels(warm, 0) == Levels{});
   assert(manual_levels({0, 0, 0}, 1) == Levels{});
-  assert((manual_levels(warm, MIN_TOUCH_BRIGHTNESS) == Levels{0, 0, 0, 85, 85, 85, 0, 0, 0}));
-  assert((manual_levels(warm, SECOND_ZONE) == Levels{0, 0, 0, 255, 119, 88, 0, 0, 0}));
-  assert((manual_levels(warm, 0.5f) == Levels{191, 106, 87, 192, 107, 87, 0, 0, 0}));
-  assert((manual_levels(warm, THIRD_ZONE) == Levels{255, 119, 88, 255, 119, 88, 0, 0, 0}));
-  assert((manual_levels(warm, 1) == Levels{255, 119, 88, 255, 119, 88, 255, 119, 88}));
+  assert((manual_levels(warm, MIN_TOUCH_BRIGHTNESS) == Levels{0, 0, 0, 96, 30, 0, 0, 0, 0}));
+  assert((manual_levels(MANUAL_SHADES[1], MIN_TOUCH_BRIGHTNESS) == Levels{0, 0, 0, 57, 30, 0, 0, 0, 0}));
+  assert((manual_levels(MANUAL_SHADES[2], MIN_TOUCH_BRIGHTNESS) == Levels{0, 0, 0, 51, 41, 30, 0, 0, 0}));
+  assert((manual_levels(warm, SECOND_ZONE) == Levels{0, 0, 0, 255, 80, 0, 0, 0, 0}));
+  assert((manual_levels(warm, 0.5f) == Levels{191, 60, 0, 192, 60, 0, 0, 0, 0}));
+  assert((manual_levels(warm, THIRD_ZONE) == Levels{255, 80, 0, 255, 80, 0, 0, 0, 0}));
+  assert((manual_levels(warm, 1) == Levels{255, 80, 0, 255, 80, 0, 255, 80, 0}));
   assert((manual_levels({0, 1, 0}, 1) == Levels{0, 255, 0, 0, 255, 0, 0, 255, 0}));
-  assert((manual_levels({0, 0, 1}, 0.0001f) == Levels{0, 0, 0, 0, 0, 85, 0, 0, 0}));
-  assert(manual_levels({0.5f, 0.1f, 0.0075f}, 0.4f) == manual_levels(warm, 0.2f));
+  assert((manual_levels({0, 0, 1}, 0.0001f) == Levels{0, 0, 0, 0, 0, 30, 0, 0, 0}));
+  assert((manual_levels({1, 0.01f, 0.0f}, MIN_TOUCH_BRIGHTNESS) == Levels{0, 0, 0, 30, 0, 0, 0, 0, 0}));
+  assert((manual_levels({1, 30.0f / 255, 0.0f}, MIN_TOUCH_BRIGHTNESS) == Levels{0, 0, 0, 100, 30, 0, 0, 0, 0}));
+  assert(manual_levels({0.5f, warm[1] / 2.0f, 0.0f}, 0.4f) == manual_levels(warm, 0.2f));
 
   for (const auto &rgb : MANUAL_SHADES) {
     PipelineFixture fixture;
@@ -53,7 +57,7 @@ void test_manual_light() {
         for (size_t c = 0; c < 3; ++c) {
           const int value = frame[z * 3 + c];
           assert(input.target[z * 3 + c] == value);
-          if (lit) {
+          if (lit && rgb[c] > 0) {
             assert(value >= MANUAL_CHANNEL_MIN);
             assert(std::abs(value - frame[3 + c]) <= 1);
           } else {
@@ -72,7 +76,7 @@ void test_manual_light() {
       input.transitioning = false;
     }
     for (size_t c = 0; c < 3; ++c)
-      assert(prev[c] == 3 * (MANUAL_CHANNEL_MIN + std::lround(rgb[c] * (255 - MANUAL_CHANNEL_MIN))));
+      assert(prev[c] == 3 * std::lround(rgb[c] * 255));
   }
 }
 
