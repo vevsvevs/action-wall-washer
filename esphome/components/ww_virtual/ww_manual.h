@@ -37,17 +37,23 @@ inline Levels manual_levels(const ManualColor &rgb, float brightness, bool movin
 
   ManualColor channel_scale{1.0f, 1.0f, 1.0f};
   if (rgb[0] > 0.0f) {
-    // Blend the correction as the requested color moves away from the warm preset.
-    const float weak_blue = std::clamp((0.05f - rgb[2] / rgb[0]) / 0.03f, 0.0f, 1.0f);
-    const float green_distance = std::abs(rgb[1] / rgb[0] - MANUAL_SHADES[0][1]);
+    // Use channel ratios so the correction also applies to colors stored by Home Assistant.
+    const float green = rgb[1] / rgb[0];
+    const float blue = rgb[2] / rgb[0];
+    const float weak_blue = std::clamp((MANUAL_SHADES[1][2] - blue) / 0.03f, 0.0f, 1.0f);
+    const float green_distance = std::abs(green - MANUAL_SHADES[0][1]);
     const float warm_green = std::max(0.0f, 1.0f - green_distance / 0.10f);
-    const float green_fade = std::clamp((0.50f - level) / (0.50f - (SECOND_ZONE + ZONE_FADE)), 0.0f, 1.0f);
-    channel_scale[1] -= 0.30f * weak_blue * warm_green * green_fade;
+    constexpr float recovery_start = THIRD_ZONE + ZONE_FADE;
+    constexpr float recovery_end = 0.85f;
+    const float dim = std::clamp((recovery_end - level) / (recovery_end - recovery_start), 0.0f, 1.0f);
+    channel_scale[1] -= 0.50f * weak_blue * warm_green * dim;
 
     const float blue_start = THIRD_ZONE + 0.05f * warm_green;
     const float blue_end = 0.70f + 0.10f * warm_green;
     const float blue_fade = std::clamp((blue_end - level) / (blue_end - blue_start), 0.0f, 1.0f);
-    channel_scale[2] -= weak_blue * blue_fade;
+    const float middle_green = std::max(0.0f, 1.0f - std::abs(green - MANUAL_SHADES[1][1]) / 0.10f);
+    const float middle_blue = std::max(0.0f, 1.0f - std::abs(blue - MANUAL_SHADES[1][2]) / 0.035f);
+    channel_scale[2] -= std::max(weak_blue * blue_fade, 0.60f * middle_green * middle_blue * dim);
   }
 
   for (size_t c = 0; c < 3; ++c) {
