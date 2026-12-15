@@ -71,6 +71,7 @@ class TouchGestures {
 };
 
 inline constexpr float MIN_TOUCH_BRIGHTNESS = 0.005f;
+inline constexpr float MIN_STREAM_BRIGHTNESS = 0.05f;
 
 class TouchRamp {
  public:
@@ -83,7 +84,8 @@ class TouchRamp {
   }
 
   float level(uint32_t now) const {
-    return std::clamp(initial_ + float(now - started_) * step_, std::min(initial_, MIN_TOUCH_BRIGHTNESS), 1.0f);
+    const float minimum = stream_ ? MIN_STREAM_BRIGHTNESS : MIN_TOUCH_BRIGHTNESS;
+    return std::clamp(initial_ + float(now - started_) * step_, std::min(initial_, minimum), 1.0f);
   }
   bool active() const { return active_; }
   bool moving(uint32_t now) const { return active_ && level(now) != level(now + 1U); }

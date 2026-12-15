@@ -321,7 +321,7 @@ int main() {
   assert(!ramp.active());
   ramp.start(6000, 0.5f, false, true);
   assert(ramp.stream() && std::abs(ramp.level(7000) - 0.0625f) < 0.00001f);
-  assert(ramp.level(9000) == MIN_TOUCH_BRIGHTNESS);
+  assert(ramp.level(9000) == MIN_STREAM_BRIGHTNESS);
   assert(!ramp.moving(9000));
 
   std::cout << "PASS: manual zones, UDP acquisition, timing, filtering, dithering, touch combinations and brightness ramp\n";

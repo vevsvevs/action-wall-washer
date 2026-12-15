@@ -31,7 +31,6 @@ class UdpActivity {
   bool active_{false};
 };
 
-inline constexpr uint16_t DEFAULT_RATE_HZ = 800;
 inline constexpr uint32_t MANUAL_TRANSITION_MS = 250;
 
 inline uint32_t period_for_rate(uint16_t hz) {
