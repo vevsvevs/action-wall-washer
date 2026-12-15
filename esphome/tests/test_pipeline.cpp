@@ -4,100 +4,78 @@
 #include "../components/ww_virtual/ww_pipeline.h"
 #include "../components/ww_virtual/ww_rainbow.h"
 #include "../components/ww_virtual/ww_touch.h"
+#include "../components/ww_virtual/ww_udp_color.h"
 
 using namespace esphome::ww_virtual;
 
 struct PipelineFixture {
-  Frame next(const RenderInput &input, uint32_t now) {
-    prepared = targets.next(input, now);
-    return output.next(prepared);
-  }
+  Frame next(const RenderInput &input, uint32_t now) { return render.next(prepare_frame(input), now); }
 
-  const Levels &levels() const { return prepared.levels; }
-
-  TargetPipeline targets;
-  OutputDither output;
-  PreparedFrame prepared;
+  StripRenderer render;
 };
 
 void test_manual_light() {
   const auto &warm = MANUAL_SHADES[0];
   const auto &medium = MANUAL_SHADES[1];
+  const auto &cold = MANUAL_SHADES[2];
   assert(manual_levels(warm, 0) == Levels{});
   assert(manual_levels({0, 0, 0}, 1) == Levels{});
-  assert((manual_levels(warm, MIN_TOUCH_BRIGHTNESS) == Levels{0, 0, 0, 96, 30, 0, 0, 0, 0}));
-  assert((manual_levels(medium, MIN_TOUCH_BRIGHTNESS) == Levels{0, 0, 0, 57, 30, 1, 0, 0, 0}));
-  assert((manual_levels(MANUAL_SHADES[2], MIN_TOUCH_BRIGHTNESS) == Levels{0, 0, 0, 51, 41, 30, 0, 0, 0}));
-  assert((manual_levels(medium, 0.5f) == Levels{191, 101, 4, 192, 102, 5, 0, 0, 0}));
-  assert(manual_levels({1, 135.2f / 255.0f, 6.1f / 255.0f}, 0.5f) == manual_levels(medium, 0.5f));
-  assert((manual_levels(warm, SECOND_ZONE) == Levels{0, 0, 0, 255, 80, 0, 0, 0, 0}));
-  assert((manual_levels(warm, 0.5f) == Levels{191, 60, 0, 192, 60, 0, 0, 0, 0}));
-  assert((manual_levels(warm, THIRD_ZONE) == Levels{255, 80, 0, 255, 80, 0, 0, 0, 0}));
-  assert((manual_levels(warm, 1) == Levels{255, 80, 0, 255, 80, 0, 255, 80, 0}));
-  assert((manual_levels({0, 1, 0}, 1) == Levels{0, 255, 0, 0, 255, 0, 0, 255, 0}));
-  assert((manual_levels({0, 0, 1}, 0.0001f) == Levels{0, 0, 0, 0, 0, 30, 0, 0, 0}));
-  assert((manual_levels({1, 0.01f, 0.0f}, MIN_TOUCH_BRIGHTNESS) == Levels{0, 0, 0, 30, 0, 0, 0, 0, 0}));
-  assert((manual_levels({1, 30.0f / 255, 0.0f}, MIN_TOUCH_BRIGHTNESS) == Levels{0, 0, 0, 100, 30, 0, 0, 0, 0}));
-  assert(manual_levels({0.5f, warm[1] / 2.0f, 0.0f}, 0.4f) == manual_levels(warm, 0.2f));
 
+  PipelineFixture fixture;
+  RenderInput input;
+  input.power = 1.0f;
+  input.manual_dither = false;
+  uint32_t now = 0;
   for (const auto &rgb : MANUAL_SHADES) {
-    PipelineFixture fixture;
-    RenderInput input;
-    input.power = 1;
-    std::array<int, 3> prev{};
-    for (int step = 1; step <= 10000; ++step) {
-      const float level = step / 10000.0f;
-      const int active = step <= 3333 ? 1 : step <= 6666 ? 2 : 3;
-      input.target = manual_levels(rgb, level);
-      const auto frame = fixture.next(input, step * 1250);
-      assert((frame[0] != 0) == (active >= 2));
-      assert(frame[3] >= MANUAL_CHANNEL_MIN);
-      assert((frame[6] != 0) == (active == 3));
-
-      std::array<int, 3> sum{};
+    for (const float brightness : {0.005f, 0.1f, 0.33f, 0.34f, 0.66f, 0.67f, 1.0f}) {
+      input.target = manual_levels(rgb, brightness);
+      const auto frame = fixture.next(input, now += 1250);
       for (size_t z = 0; z < ZONE_COUNT; ++z) {
-        const bool lit = frame[z * 3] != 0;
         for (size_t c = 0; c < 3; ++c) {
-          const int value = frame[z * 3 + c];
-          assert(input.target[z * 3 + c] == value);
-          if (lit && rgb[c] > 0) {
-            if (rgb == medium && c == 2)
-              assert(value >= 1 && value <= 6);
-            else
-              assert(value >= MANUAL_CHANNEL_MIN);
-            assert(std::abs(value - frame[3 + c]) <= 1);
-          } else {
-            assert(value == 0);
-          }
-          sum[c] += value;
+          const auto expected = static_cast<uint8_t>(rgb[c] * brightness * 255.0f + 0.5f);
+          assert(frame[z * 3 + c] == expected);
         }
       }
-      for (size_t c = 0; c < 3; ++c) assert(sum[c] >= prev[c]);
-      if (step > 1) assert(sum[0] - prev[0] <= 1);
-      prev = sum;
-
-      // Holding the sensor uses the same whole codes as a stationary slider.
-      input.transitioning = true;
-      for (int i = 0; i < 4; ++i) assert(fixture.next(input, step * 1250 + i + 1) == frame);
-      input.transitioning = false;
     }
-    for (size_t c = 0; c < 3; ++c)
-      assert(prev[c] == 3 * std::lround(rgb[c] * 255));
   }
+  assert((manual_levels(warm, 1) == Levels{255, 80, 0, 255, 80, 0, 255, 80, 0}));
+  assert((manual_levels(medium, 1) == Levels{255, 135, 6, 255, 135, 6, 255, 135, 6}));
+  assert((manual_levels(cold, 1) == Levels{255, 205, 150, 255, 205, 150, 255, 205, 150}));
+
+  // Stable fractional light is dithered by default. Phase seeds distribute
+  // the pulses over three zones while leaving each zone's average unchanged.
+  PipelineFixture staggered;
+  input = {};
+  input.power = 1.0f;
+  input.target = manual_levels({1, 0, 0}, 0.25f / 255.0f);
+  std::array<unsigned, 3> sums{};
+  for (uint32_t t = 0; t < 16; ++t) {
+    const auto frame = staggered.next(input, t * 1250);
+    assert(frame[0] + frame[3] + frame[6] <= 1);
+    for (size_t z = 0; z < ZONE_COUNT; ++z) sums[z] += frame[z * 3];
+  }
+  assert((sums == std::array<unsigned, 3>{4, 4, 4}));
+  input.manual_dither = false;
+  assert(staggered.next(input, 20000) == Frame{});
+  input.target = manual_levels({1, 0, 0}, 1.5f / 255.0f);
+  assert((staggered.next(input, 21250) == Frame{2, 0, 0, 2, 0, 0, 2, 0, 0}));
+  input.power = 0.5f;
+  assert((staggered.next(input, 22500) == Frame{1, 0, 0, 1, 0, 0, 1, 0, 0}));
+  input.power = 0.0f;
+  assert(staggered.next(input, 23750) == Frame{});
 }
 
-int main() {
-  test_manual_light();
+void test_udp() {
   UdpActivity signal;
   signal.packet(10);
-  signal.expire(411, UDP_TIMEOUT_MS);
+  signal.expire(411, 1000);
   signal.packet(420);
   assert(!signal.active());
   signal.packet(500);
   assert(signal.active());
-  signal.expire(5499, UDP_TIMEOUT_MS);
+  signal.expire(1499, 1000);
   assert(signal.active());
-  signal.expire(5500, UDP_TIMEOUT_MS);
+  signal.expire(1500, 1000);
   assert(!signal.active());
   signal.packet(0xfffffff0U);
   signal.packet(20);
@@ -105,169 +83,169 @@ int main() {
   signal.reset();
   assert(!signal.active());
 
+  assert(select_source(true, false, true) == Source::MANUAL);
+  assert(select_source(true, true, true) == Source::UDP);
+  assert(select_source(false, true, true) == Source::EFFECT);
+  assert(select_source(false, true, false) == Source::MANUAL);
+
+  FrameCadence cadence;
+  for (uint32_t t = 0; t < 230000; t += 20000)
+    cadence.observe_udp(t, 2);
+  assert(cadence.period() == 10000);
+  cadence.observe_udp(2000000, 1);
+  assert(cadence.period() == 0);
+
+  SceneCutDetector cuts;
+  Levels levels{};
+  assert(!cuts.observe(levels, true));
+  levels[0] = 100;
+  assert(!cuts.observe(levels, false));
+  levels[3] = 80;
+  levels[6] = 100;
+  assert(cuts.observe(levels, false));
+  assert(!cuts.observe(levels, false));
+
+  UdpColor color;
+  color.set_balance(2, 1.0f);
+  color.set_gamma(1.0f);
+  color.set_saturation(1.0f);
+  const Frame raw{25, 50, 75, 120, 120, 120, 200, 150, 25};
+  auto tuned = color.apply(raw);
+  for (size_t i = 0; i < raw.size(); ++i) assert(std::abs(tuned[i] - raw[i]) < 0.001f);
+  assert(!color.dirty());
+  color.set_mix(1, 0, 0.4f);
+  color.set_mix(2, 0, 0.2f);
+  assert(color.dirty());
+  tuned = color.apply(raw);
+  assert(std::abs(tuned[0] - 45) < 0.001f);
+  for (size_t i = 3; i < 6; ++i) assert(std::abs(tuned[i] - 120) < 0.001f);
+  color.set_black(50);
+  color.set_white(200);
+  color.set_balance(1, 0.5f);
+  color.set_gamma_blue(2.0f);
+  tuned = color.apply(raw);
+  assert(tuned[1] == 0);
+  assert(std::abs(tuned[2] - 255.0f / 36) < 0.001f);
+  assert(std::abs(tuned[4] - 59.5f) < 0.001f);
+  assert(tuned[8] == 0);
+
+  // The manual toggle only affects manual light. A steady UDP target
+  // retains all quarter codes, including with interpolation and smoothing off.
+  PipelineFixture raw_output;
+  RenderInput input;
+  input.manual_dither = false;
+  input.power = 1.0f;
+  input.source_transition_us = 0;
+  raw_output.next(input, 0);
+  input.source = Source::UDP;
+  input.gain = 0.5f;
+  input.target.fill(1);
+  raw_output.next(input, 0);
+  unsigned total = 0;
+  for (uint32_t t = 1250; t <= 50000; t += 1250)
+    total += raw_output.next(input, t)[0];
+  assert(total == 20);
+
+  // New packet targets are interpolated on the worker clock, not the
+  // receive cadence. With zero smoothing a scene cut can bypass it entirely.
+  PipelineFixture interpolation;
+  input.gain = 1.0f;
+  input.interpolation_us = 20000;
+  input.target.fill(0);
+  input.source = Source::MANUAL;
+  interpolation.next(input, 0);
+  input.source = Source::UDP;
+  assert(interpolation.next(input, 1000)[0] == 0);
+  input.target.fill(200);
+  assert(interpolation.next(input, 10000)[0] == 0);
+  assert(interpolation.next(input, 20000)[0] == 100);
+  assert(interpolation.next(input, 30000)[0] == 200);
+  input.interpolation_us = 0;
+  input.target.fill(20);
+  assert(interpolation.next(input, 31250)[0] == 20);
+
+  // Elapsed-time smoothing is independent of task wake jitter.
+  PipelineFixture regular, jittered;
+  input.smoothing_us = 100000;
+  input.target.fill(0);
+  input.source = Source::MANUAL;
+  regular.next(input, 0);
+  jittered.next(input, 0);
+  input.source = Source::UDP;
+  regular.next(input, 0);
+  jittered.next(input, 0);
+  input.target.fill(200);
+  regular.next(input, 1000);
+  jittered.next(input, 1000);
+  for (uint32_t t : {26000U, 51000U, 76000U}) regular.next(input, t);
+  for (uint32_t t : {31000U, 66000U}) jittered.next(input, t);
+  assert(std::abs(int(regular.next(input, 101000)[0]) - 126) <= 1);
+  assert(std::abs(int(jittered.next(input, 101000)[0]) - 126) <= 1);
+
+  // Preserve the integrated smoothing even if a late output tick spans
+  // both a ramp and the constant tail after it.
+  StripTransition transition;
+  StripLevels fixed{};
+  transition.retarget(fixed, 0, 0, 0);
+  fixed.fill(200 * 256);
+  transition.retarget(fixed, 1000, 20000, 10000);
+  transition.advance(31000);
+  const float expected = 200.0f - 100.0f * (1.0f - std::exp(-2.0f)) * std::exp(-1.0f);
+  assert(std::abs(transition.level(0) / 256.0f - expected) < 0.01f);
+}
+
+void test_source_and_effects() {
+  PipelineFixture fixture;
+  RenderInput input;
+  input.power = 1.0f;
+  input.target.fill(100);
+  assert(fixture.next(input, 0)[0] == 100);
+  input.source = Source::UDP;
+  input.target.fill(200);
+  assert(fixture.next(input, 1250)[0] == 100);
+  assert(fixture.next(input, 126250)[0] == 150);
+  assert(fixture.next(input, 251250)[0] == 200);
+  input.source = Source::MANUAL;
+  input.manual_dither = false;
+  input.target.fill(50);
+  assert(fixture.next(input, 252500)[0] == 200);
+  assert(fixture.next(input, 377500)[0] == 125);
+  assert(fixture.next(input, 502500)[0] == 50);
+
+  // Local effects keep their RGB and dithering. Changing to an effect cancels
+  // the source fade; turning it off fades the last visible frame.
+  input.source = Source::EFFECT;
+  input.target = {5, 6, 7, 37, 0, 0, 0, 32, 255};
+  input.gain = 0.25f;
+  std::array<unsigned, 9> sums{};
+  for (uint32_t t = 503750; t < 508750; t += 1250) {
+    const auto frame = fixture.next(input, t);
+    for (size_t i = 0; i < sums.size(); ++i) sums[i] += frame[i];
+  }
+  for (size_t i = 0; i < sums.size(); ++i) assert(sums[i] == input.target[i]);
+  input.power = 0.0f;
+  assert(fixture.next(input, 508750)[8] == 64);
+  assert(fixture.next(input, 633750)[8] == 32);
+  assert(fixture.next(input, 758750) == Frame{});
+}
+
+int main() {
+  test_manual_light();
+  test_udp();
+  test_source_and_effects();
+
   assert(period_for_rate(0) == 3333);
   assert(period_for_rate(300) == 3333);
   assert(period_for_rate(400) == 2500);
   assert(period_for_rate(800) == 1250);
   assert(period_for_rate(1000) == 1250);
 
-  PipelineFixture fixed;
-  RenderInput input;
-  input.power = 1.0f;
-  input.target.fill(1.25f);
-  for (uint32_t t = 0; t < 10000; t += 1250) {
-    const auto frame = fixed.next(input, t);
-    for (auto v : frame) assert(v == 1);
-  }
-  input.transitioning = true;
-  unsigned sum = 0;
-  for (uint32_t t = 10000; t < 15000; t += 1250) {
-    const auto frame = fixed.next(input, t);
-    for (auto v : frame) assert(v == frame[0] && (v == 1 || v == 2));
-    sum += frame[0];
-  }
-  assert(sum == 5);
-  input.transitioning = false;
-  assert(fixed.next(input, 15000)[0] == 1);
-  input.power = 0.0f;
-  assert(fixed.next(input, 16250) == Frame{});
-
-  // Effects retain raw RGB and dither brightness-scaled animation frames
-  // even after ESPHome's transition ends.
-  PipelineFixture effect;
-  input.source = Source::EFFECT;
-  input.power = 1.0f;
-  input.gain = 0.25f;
-  input.target = {5, 6, 7, 37, 0, 0, 0, 32, 255};
-  std::array<unsigned, 9> sums{};
-  for (uint32_t t = 0; t < 5000; t += 1250) {
-    const auto frame = effect.next(input, t);
-    for (size_t i = 0; i < frame.size(); ++i) sums[i] += frame[i];
-  }
-  for (size_t i = 0; i < sums.size(); ++i) assert(sums[i] == input.target[i]);
-
-  // Like the Box, effects use the latest RGB in each zone. UDP smoothing
-  // has no effect on a native animation.
-  input.filter_us = 500000;
-  input.gain = 1.0f;
-  input.target = {0, 0, 0, 0, 80, 0, 0, 0, 200};
-  assert((effect.next(input, 5000) == Frame{0, 0, 0, 0, 80, 0, 0, 0, 200}));
-  input.target = {200, 0, 0, 0, 80, 0, 0, 0, 0};
-  assert((effect.next(input, 6250) == Frame{200, 0, 0, 0, 80, 0, 0, 0, 0}));
-  input.gain = 0.5f;
-  assert((effect.next(input, 7500) == Frame{100, 0, 0, 0, 40, 0, 0, 0, 0}));
-
-  // The UDP response depends on elapsed time and is source-local.
-  PipelineFixture regular, jittered;
-  input.source = Source::UDP;
-  input.gain = 1.0f;
-  input.filter_us = 100000;
-  input.target.fill(0.0f);
-  regular.next(input, 0);
-  jittered.next(input, 0);
-  input.target.fill(200.0f);
-  for (uint32_t t : {25000U, 50000U, 75000U}) regular.next(input, t);
-  for (uint32_t t : {30000U, 65000U}) jittered.next(input, t);
-  regular.next(input, 100000);
-  jittered.next(input, 100000);
-  assert(std::abs(regular.levels()[0] - 126.424f) < 0.01f);
-  assert(std::abs(regular.levels()[0] - jittered.levels()[0]) < 0.001f);
-
-  // At zero filter, different UDP targets still use dithering while moving.
-  // A static UDP target keeps dithering while RAW remains the source.
-  PipelineFixture raw;
-  input.filter_us = 0;
-  input.gain = 0.5f;
-  bool saw_zero = false, saw_one = false;
-  for (uint32_t t = 0; t < 250000; t += 1250) {
-    input.target.fill(1.0f);
-    input.target[8] = 1.0f + (t / 16000 % 2);
-    const auto frame = raw.next(input, t);
-    saw_zero |= frame[0] == 0;
-    saw_one |= frame[0] == 1;
-  }
-  assert(saw_zero && saw_one);
-  for (uint32_t tau : {0U, 100000U, 400000U}) {
-    PipelineFixture static_raw;
-    input.filter_us = tau;
-    input.target.fill(1.0f);
-    for (uint32_t t = 0; t < 3000000; t += 1250) static_raw.next(input, t);
-
-    unsigned high = 0;
-    for (uint32_t t = 3000000; t < 3050000; t += 1250) {
-      const auto frame = static_raw.next(input, t);
-      for (auto v : frame) assert(v == frame[0] && v <= 1);
-      high += frame[0];
-    }
-    assert(high == 20);
-
-    input.source = Source::MANUAL;
-    static_raw.next(input, 3050000);
-    for (uint32_t t = 3300000; t < 3350000; t += 1250) assert(static_raw.next(input, t)[0] == 1);
-    input.source = Source::UDP;
-  }
-
-  // With the filter enabled, dithering persists while a target is being
-  // approached, and a switch to manual fades from the rendered levels.
-  PipelineFixture fades;
-  input.filter_us = 100000;
-  input.gain = 1.0f;
-  input.target.fill(1.25f);
-  fades.next(input, 0xffffff00U);
-  input.target.fill(7.5f);
-  fades.next(input, 99744);
-  assert(fades.levels()[0] > 4.0f && fades.levels()[0] < 6.0f);
-  unsigned settled_sum = 0;
-  for (uint32_t t = 2200000; t < 2205000; t += 1250) settled_sum += fades.next(input, t)[0];
-  assert(settled_sum == 30);
-  input.source = Source::MANUAL;
-  input.target.fill(0.0f);
-  fades.next(input, 2300000);
-  assert(fades.levels()[0] == 7.5f);
-  assert(fades.next(input, 2425000)[0] == 4);
-  assert(fades.levels()[0] == 3.75f);
-  // Returning from UDP to a steady manual state interpolates the color
-  // and rounds each result. A manual LightState transition can still dither.
-  for (uint32_t t : {2425000U, 2426250U, 2427500U, 2428750U})
-    assert(fades.next(input, t)[0] == 4);
-  assert(fades.next(input, 2550000) == Frame{});
-
-  // The writer can keep dithering a snapshot at the nearest quarter code.
-  TargetPipeline targets;
-  OutputDither output;
-  input.source = Source::UDP;
-  input.filter_us = 0;
-  input.target = {0.12f, 0.13f, 0.375f, 1.24f, 254.96f, 255.0f, 0.0f, 0.30f, 1.0f};
-  const auto prepared = targets.next(input, 0);
-  sums = {};
-  for (unsigned step = 0; step < 800; ++step) {
-    const auto frame = output.next(prepared);
-    for (size_t i = 0; i < frame.size(); ++i) sums[i] += frame[i];
-  }
-  assert(sums[0] == 0 && sums[1] == 200 && sums[2] == 400);
-  for (size_t i = 0; i < sums.size(); ++i)
-    assert(sums[i] == 200U * static_cast<unsigned>(prepared.levels[i] * 4.0f + 0.5f));
-
-  // Even if the writer misses the intervening off snapshot, it must start
-  // a fresh error sequence when a new source generation reaches it.
-  output.reset_error();
-  assert(output.next(prepared)[7] == 0);
-  assert(output.next(prepared)[7] == 1);
-  input.power = 0.0f;
-  targets.next(input, 1000000);
-  input.power = 1.0f;
-  assert(output.next(targets.next(input, 1001250))[7] == 0);
-
-  // At both low-end boundaries the normal per-step residual determines
-  // the first pulse.
-  OutputDither edges;
-  PreparedFrame edge{{0.0f, 1.0f}, 1, true, true};
-  edges.next(edge);
-  edge.levels = {0.25f, 0.75f};
-  const auto first = edges.next(edge);
-  assert(first[0] == 0 && first[1] == 1);
-  assert(edges.next(edge)[0] == 1);
-  assert(edges.next(edge)[1] == 0);
+  int8_t error = 0;
+  assert(strip_output_level(31, true, error) == 0);
+  assert(strip_output_level(32, true, error) == 0);
+  assert(strip_output_level(32, true, error) == 1);
+  assert(strip_output_level(384, false, error) == 2 && error == 0);
+  assert(strip_output_level(255 * 256, true, error) == 255);
 
   assert(low_toe(0) == 0 && low_toe(6) == 0.25f && low_toe(12) == 1 && low_toe(32) == 32);
   const auto rainbow_start = rainbow_zones(0);
@@ -335,14 +313,14 @@ int main() {
   TouchRamp ramp;
   ramp.start(1000, 0.3f, true, false);
   assert(ramp.active() && !ramp.stream());
-  assert(std::abs(ramp.level(1001) - 0.30025f) < 0.00001f);
-  assert(std::abs(ramp.level(1800) - 0.5f) < 0.00001f);
+  assert(std::abs(ramp.level(1001) - 0.3004375f) < 0.00001f);
+  assert(std::abs(ramp.level(1800) - 0.65f) < 0.00001f);
   assert(ramp.level(6000) == 1.0f);
   assert(ramp.moving(1800) && !ramp.moving(6000));
   ramp.finish();
   assert(!ramp.active());
   ramp.start(6000, 0.5f, false, true);
-  assert(ramp.stream() && std::abs(ramp.level(7000) - 0.25f) < 0.00001f);
+  assert(ramp.stream() && std::abs(ramp.level(7000) - 0.0625f) < 0.00001f);
   assert(ramp.level(9000) == MIN_TOUCH_BRIGHTNESS);
   assert(!ramp.moving(9000));
 

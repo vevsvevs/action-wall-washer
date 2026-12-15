@@ -11,10 +11,11 @@
 #include "ww_output.h"
 #include "ww_rainbow.h"
 #include "ww_touch.h"
+#include "ww_udp_color.h"
 
 namespace esphome::ww_virtual {
 
-class VirtualOutput final : public light::AddressableLight {
+class VirtualOutput final : public light::AddressableLight, public light::LightRemoteValuesListener {
  public:
   VirtualOutput()
       : internal_accessor_(pixels_.data(), effect_data_.data(),
@@ -31,6 +32,29 @@ class VirtualOutput final : public light::AddressableLight {
   }
   std::unique_ptr<light::LightTransformer> create_default_transition() override {
     return light::LightOutput::create_default_transition();
+  }
+
+  void setup_state(light::LightState *state) override {
+    AddressableLight::setup_state(state);
+    state->add_remote_values_listener(this);
+  }
+
+  void on_light_remote_values_update() override {
+    auto &light = *this->state_parent_;
+    if (!light.remote_values.is_on()) {
+      expected_on_ = light.remote_values;
+      expected_on_.set_state(true);
+      was_off_ = true;
+      return;
+    }
+
+    if (was_off_) {
+      was_off_ = false;
+      // Home Assistant can include the unchanged color mode in a plain turn-on.
+      if (selected_effect_ != 0 && light.get_current_effect_index() == 0 && light.remote_values == expected_on_)
+        light.make_call().set_effect(selected_effect_).set_publish(false).set_save(false).perform();
+    }
+    selected_effect_ = light.get_current_effect_index();
   }
 
   // Native addressable effects use this RAM buffer. Overall brightness and
@@ -57,10 +81,8 @@ class VirtualOutput final : public light::AddressableLight {
         std::copy(pixels_.begin(), pixels_.end(), input.target.begin());
     } else {
       input.gain = 1.0f;
-      // Include the power transition before applying the manual code floor.
       input.target = manual_levels({v.get_red(), v.get_green(), v.get_blue()},
-                                   v.get_color_brightness() * brightness * input.power);
-      input.power = input.power > 0.0f ? 1.0f : 0.0f;
+                                   v.get_color_brightness() * brightness);
     }
   }
 
@@ -69,7 +91,9 @@ class VirtualOutput final : public light::AddressableLight {
   std::array<uint8_t, ZONE_COUNT> effect_data_{};
   light::RawBufferColorAccessor internal_accessor_;
   Levels rainbow_{};
-  bool rainbow_active_{false};
+  light::LightColorValues expected_on_{};
+  uint32_t selected_effect_{0};
+  bool rainbow_active_{false}, was_off_{false};
 };
 
 class RainbowEffect final : public light::AddressableLightEffect {
@@ -97,105 +121,145 @@ class RainbowEffect final : public light::AddressableLightEffect {
 
 class Compositor {
  public:
-  void setup() { wire_.setup(); }
+  void setup(uint16_t port, uint32_t timeout_ms) {
+    port_ = port;
+    timeout_ms_ = timeout_ms;
+    wire_.setup();
+  }
+
+  UdpColor &udp_color() { return udp_color_; }
 
   void service(VirtualOutput &output, light::LightState &light,
-               bool wifi_up, float filter_ms, float stream_brightness, uint32_t transition_us,
-               float manual_brightness, bool adjusting, uint16_t hz) {
+               bool wifi_up, float filter_ms, float cut_percent, bool interpolate, float stream_brightness,
+               uint32_t transition_us, float manual_brightness, bool adjusting, bool manual_dither, uint16_t hz) {
     const uint32_t now = esphome::millis();
     const auto index = light.get_current_effect_index();
     const bool ambilight = index != 0 && index == light.get_effect_index("Ambilight", 9);
-    poll_(now, wifi_up, ambilight && light.remote_values.is_on());
+    const bool requested_on = light.remote_values.is_on();
+    if (requested_on != requested_on_) {
+      fast_power_off_ = !requested_on && source_ != Source::MANUAL;
+      power_request_ms_ = now;
+      requested_on_ = requested_on;
+    }
+    armed_ = ambilight;
+    const bool received = poll_(now, wifi_up, ambilight && requested_on);
 
     RenderInput input;
-    input.power = light.current_values.get_state();
-    input.transitioning = light.is_transitioning() || adjusting;
+    input.power = fast_power_off_ ? 0.0f : light.current_values.get_state();
+    input.source = select_source(ambilight, activity_.active(), index != 0);
+    input.manual_dither = manual_dither;
     input.source_transition_us = transition_us;
-    if (activity_.active()) {
-      input.source = Source::UDP;
+    const bool source_changed = input.source != source_;
+    if (input.source == Source::UDP) {
+      const bool retune = udp_color_.dirty();
+      if (received || source_changed || retune) {
+        udp_levels_ = udp_color_.apply(rgb_);
+        scene_cut_ = cuts_.observe(udp_levels_, source_changed || retune);
+      }
+      input.target = udp_levels_;
       input.gain = std::isfinite(stream_brightness) ? std::clamp(stream_brightness, 0.0f, 1.0f) : 1.0f;
-      std::copy(rgb_.begin(), rgb_.end(), input.target.begin());
+      const float filter = std::isfinite(filter_ms) ? std::clamp(filter_ms, 0.0f, 500.0f) : 45.0f;
+      const float cut = std::isfinite(cut_percent) ? std::clamp(cut_percent * 0.01f, 0.0f, 1.0f) : 0.2f;
+      input.smoothing_us = static_cast<uint32_t>(filter * 1000.0f * (scene_cut_ ? cut : 1.0f) + 0.5f);
+      input.interpolation_us = interpolate ? cadence_.period() : 0U;
+      if (scene_cut_ && cut < 1.0f) input.interpolation_us = std::min<uint32_t>(input.interpolation_us, 8000U);
     } else {
-      const bool artistic = index != 0 && !ambilight;
-      input.source = artistic ? Source::EFFECT : Source::MANUAL;
-      output.capture(input, light, artistic, manual_brightness);
+      output.capture(input, light, input.source == Source::EFFECT, manual_brightness);
     }
 
-    // Same default transition policy as the Box; touches can request the
-    // short brightness fade even when a native effect is selected.
-    const uint32_t default_transition = input.source == Source::MANUAL ? 250U : 0U;
+    const uint32_t default_transition = input.source == Source::MANUAL ? MANUAL_TRANSITION_MS : 0U;
     if (light.get_default_transition_length() != default_transition)
       light.set_default_transition_length(default_transition);
 
-    if (source_ != input.source) {
+    if (source_changed) {
       fade_window_ = source_ == Source::UDP && input.source == Source::MANUAL && input.power > 0;
-      source_ = input.source;
       source_changed_ms_ = now;
+      source_ = input.source;
     }
     if (fade_window_ && now - source_changed_ms_ > transition_us / 1000U + 12U)
       fade_window_ = false;
-    input.filter_us = std::isfinite(filter_ms) ? uint32_t(std::clamp(filter_ms, 0.0f, 500.0f)) * 1000U : 100000U;
-    const bool timed = input.power > 0 && (input.source != Source::MANUAL || input.transitioning || fade_window_);
+    const bool power_fade = fast_power_off_ && now - power_request_ms_ <= MANUAL_TRANSITION_MS + 12U;
+    const bool timed = power_fade || (input.power > 0 && (input.source != Source::MANUAL || manual_dither ||
+                                                       light.is_transitioning() || adjusting || fade_window_));
     wire_.submit(input, hz, timed);
     wire_.log_stats(now);
   }
 
-  bool active() const { return activity_.active(); }
+  bool active() const { return source_ == Source::UDP && requested_on_; }
+  float input_fps() const { return active() && cadence_.period() != 0 ? 1000000.0f / cadence_.period() : 0.0f; }
+  const char *source_name() const {
+    if (!requested_on_) return "Off";
+    if (source_ == Source::UDP) return "HyperHDR / UDP";
+    if (source_ == Source::EFFECT) return "Effect";
+    return armed_ ? "Light (Ambilight standby)" : "Light";
+  }
+  Frame last_frame() const { return wire_.last_frame(); }
 
  private:
-  void poll_(uint32_t now, bool wifi_up, bool armed) {
+  bool poll_(uint32_t now, bool wifi_up, bool armed) {
     if (!wifi_up) {
       activity_.reset();
+      cadence_ = {};
       socket_.reset();
       tried_open_ = false;
-      return;
+      return false;
     }
-    if (armed)
-      activity_.expire(now, UDP_TIMEOUT_MS);
-    else
+    if (armed) {
+      const bool was_active = activity_.active();
+      activity_.expire(now, timeout_ms_);
+      if (was_active && !activity_.active()) cadence_ = {};
+    } else {
       activity_.reset();
+      cadence_ = {};
+    }
 
     if (!socket_ && (!tried_open_ || now - last_open_ >= 5000U)) {
       tried_open_ = true;
       last_open_ = now;
       open_();
     }
-    if (!socket_) return;
+    if (!socket_) return false;
 
     std::array<uint8_t, Frame{}.size() + 1> packet{};
+    uint32_t received = 0;
     for (unsigned attempt = 0; attempt < 12; ++attempt) {
       const auto size = socket_->read(packet.data(), packet.size());
       if (size < 0) break;
-      if (static_cast<size_t>(size) != rgb_.size()) continue;
-      if (armed) {
-        std::copy_n(packet.begin(), rgb_.size(), rgb_.begin());
-        activity_.packet(now);
-      }
+      if (!armed || static_cast<size_t>(size) != rgb_.size()) continue;
+      std::copy_n(packet.begin(), rgb_.size(), rgb_.begin());
+      activity_.packet(now);
+      ++received;
     }
+    if (received != 0) cadence_.observe_udp(esphome::micros(), received);
+    return received != 0;
   }
 
   void open_() {
     auto sock = socket::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     sockaddr_storage address{};
     auto *addr = reinterpret_cast<sockaddr *>(&address);
-    const auto len = socket::set_sockaddr(addr, sizeof(address), "0.0.0.0", 5568);
+    const auto len = socket::set_sockaddr(addr, sizeof(address), "0.0.0.0", port_);
     if (!sock || !len || sock->setblocking(false) < 0 || sock->bind(addr, len) < 0) {
-      ESP_LOGW("ww_virtual", "Cannot listen for UDP RAW on port 5568; will retry");
+      ESP_LOGW("ww_virtual", "Cannot listen for UDP RAW on port %u; will retry", unsigned(port_));
       return;
     }
     socket_ = std::move(sock);
-    ESP_LOGI("ww_virtual", "Listening for three UDP RAW RGB zones on port 5568");
+    ESP_LOGI("ww_virtual", "Listening for three UDP RAW RGB zones on port %u", unsigned(port_));
   }
 
   std::unique_ptr<socket::Socket> socket_;
   UdpActivity activity_;
+  FrameCadence cadence_;
+  SceneCutDetector cuts_;
+  UdpColor udp_color_;
   StripOutput wire_;
   Source source_{Source::MANUAL};
-  uint32_t source_changed_ms_{0};
-  bool fade_window_{false};
+  uint32_t source_changed_ms_{0}, power_request_ms_{0}, last_open_{0}, timeout_ms_{1000};
+  uint16_t port_{5568};
+  bool fade_window_{false}, scene_cut_{false}, tried_open_{false};
+  bool armed_{false}, requested_on_{false}, fast_power_off_{false};
   Frame rgb_{};
-  uint32_t last_open_{0};
-  bool tried_open_{false};
+  Levels udp_levels_{};
 };
 
 inline Compositor compositor;

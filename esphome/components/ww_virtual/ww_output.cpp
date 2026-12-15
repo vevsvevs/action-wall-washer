@@ -34,7 +34,6 @@ constexpr size_t WIRE_BYTES = 2 * PADDING + Frame{}.size() * 8;
 constexpr uint32_t SPI_LENGTH = (WIRE_BYTES << SPI_TX_TRAHS_LEN_POSI) | SPI_TX_FINISH_EN;
 
 TaskHandle_t worker_task = nullptr;
-volatile uint32_t timer_ticks = 0;
 StaticSemaphore_t done_storage;
 SemaphoreHandle_t dma_done = nullptr;
 alignas(4) std::array<uint8_t, WIRE_BYTES> wire{};
@@ -43,7 +42,6 @@ bool dma_ready = false;
 void write_reg(uint32_t addr, uint32_t value) { *reinterpret_cast<volatile uint32_t *>(uintptr_t(addr)) = value; }
 
 void notify_timer(UINT8) {
-  timer_ticks = timer_ticks + 1U;
   BaseType_t wake = pdFALSE;
   if (worker_task) vTaskNotifyGiveFromISR(worker_task, &wake);
   // Match Sync Box: the same tick wakes the main loop to prepare RGB.
@@ -235,30 +233,11 @@ void StripOutput::configure_timer_(uint32_t period) {
 void StripOutput::submit(const RenderInput &input, uint16_t hz, bool timed) {
   if (!ready_) return;
   const uint32_t period = timed ? period_for_rate(hz) : 0U;
-  const uint32_t previous_period = prepared_period_;
-  const bool period_changed = period != previous_period;
-  if (period == 0 && !period_changed && last_input_ == input) return;
-
-  uint32_t start, tick;
-  bool hardware_clock;
-  {
-    const InterruptLock lock;
-    start = wire_micros_locked();
-    tick = timer_ticks;
-    hardware_clock = timer_running_ && period_ == period;
-  }
-  const bool source_changed = input.source != last_input_.source || (input.power > 0) != (last_input_.power > 0);
-  if (period && !period_changed && !source_changed) {
-    // Sample the newest tick once. Other main-loop wakes need no extra
-    // filtering step, and missed ticks do not require a catch-up burst.
-    const bool due = hardware_clock ? tick != last_timer_tick_ : start - last_prepared_us_ >= period;
-    if (!due) return;
-  }
-  last_timer_tick_ = tick;
-  last_prepared_us_ = start;
+  const bool period_changed = period != prepared_period_;
+  if (!period_changed && last_input_ == input) return;
+  const uint32_t start = wire_micros();
   last_input_ = input;
-
-  const auto frame = targets_.next(input, start);
+  const auto frame = prepare_frame(input);
   const uint32_t duration = wire_micros() - start;
   {
     const InterruptLock lock;
@@ -267,13 +246,18 @@ void StripOutput::submit(const RenderInput &input, uint16_t hz, bool timed) {
     ++preparations_;
     max_prepare_us_ = std::max(max_prepare_us_, duration);
   }
-  // A running timer or RTOS timeout delivers the next timed write.
-  if (period == 0 || previous_period == 0) xTaskNotifyGive(worker_task);
+  // With the clock running, the next tick consumes the latest target.
+  if (period == 0 || period_changed) xTaskNotifyGive(worker_task);
+}
+
+Frame StripOutput::last_frame() const {
+  const InterruptLock lock;
+  return last_frame_;
 }
 
 void StripOutput::run_() {
   Frame sent{};
-  OutputDither dither;
+  StripRenderer renderer;
   bool valid = false, wire_started = false, timed_step_seen = false;
   uint32_t previous_step = 0, wire_end = 0;
   TickType_t wait = pdMS_TO_TICKS(1000);
@@ -317,7 +301,7 @@ void StripOutput::run_() {
       previous_step = now;
       timed_step_seen = true;
     }
-    const auto frame = dither.next(target);
+    const auto frame = renderer.next(target, now);
     const bool refresh = target.on && now - wire_end >= 1000000U;
     if (valid && !refresh && frame == sent) continue;
 
@@ -330,13 +314,16 @@ void StripOutput::run_() {
     wire_end = wire_micros();
     {
       const InterruptLock lock;
-      if (valid) ++frames_;
+      if (valid) {
+        ++frames_;
+        last_frame_ = frame;
+      }
       if (!valid || (was_dma && !dma_ready)) ++faults_;
     }
     if (valid)
       sent = frame;
     else
-      dither.reset_error();
+      renderer.reset_error(target.on && target.source == Source::MANUAL);
   }
 }
 

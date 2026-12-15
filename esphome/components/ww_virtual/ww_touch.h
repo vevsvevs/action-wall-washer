@@ -77,7 +77,7 @@ class TouchRamp {
   void start(uint32_t now, float initial, bool brighter, bool stream) {
     started_ = now;
     initial_ = std::isfinite(initial) ? std::clamp(initial, 0.0f, 1.0f) : 1.0f;
-    step_ = brighter ? 0.00025f : -0.00025f;
+    step_ = brighter ? 0.0004375f : -0.0004375f;
     stream_ = stream;
     active_ = true;
   }
