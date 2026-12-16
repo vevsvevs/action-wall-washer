@@ -14,13 +14,27 @@ esphome:
   name_add_mac_suffix: true
   project:
     name: vevsvevs.action-wall-washer
-    version: "1.1.1"
+    version: "1.1.2"
   min_version: 2026.11.1
   loop_interval: 2ms
   on_boot:
     priority: -100
     then:
       - lambda: esphome::ww_virtual::compositor.setup(${udp_port}, ${udp_timeout_ms});
+      - lambda: |-
+          // Convert the saved smoothing percentage into the inverse 0–10 scale.
+          float value;
+          auto current = id(ambilight_cut_boost).make_entity_preference<float>();
+          if (current.load(&value))
+            return;
+          constexpr char old_name[] = "Ambilight smoothing cut";
+          auto old = global_preferences->make_preference<float>(fnv1_hash_object_id(old_name, sizeof(old_name) - 1));
+          if (old.load(&value) && value >= 0.0f && value <= 100.0f) {
+            auto call = id(ambilight_cut_boost).make_call();
+            call.set_value(roundf((100.0f - value) / 10.0f));
+            call.perform();
+          }
+      - lambda: id(physical_button).publish_state("None");
   on_loop:
     then:
       - lambda: |-
@@ -29,6 +43,8 @@ esphome:
           const uint32_t now = millis();
           const bool light_on = light.remote_values.is_on();
           const auto action = touch_gestures.update(now, id(touch_button).state, light_on);
+          if (const char *gesture = gesture_name(action))
+            id(physical_button).publish_state(gesture);
           switch (action) {
             case TouchAction::ON:
               light.turn_on().perform();
@@ -82,7 +98,7 @@ esphome:
               manual_brightness = level;
           }
           compositor.service(*id(normal_pixels), light, id(wifi_link).is_connected(),
-              id(stream_smoothing).state, id(stream_smoothing_cut).state, id(stream_interpolation).state,
+              id(stream_smoothing).state, id(stream_interpolation).state,
               udp_brightness, ${source_transition_ms}U * 1000U,
               manual_brightness, touch_ramp.moving(now), id(manual_dithering).state,
               ${dither_frequency_hz});
@@ -261,19 +277,35 @@ number:
       sorting_group_id: grp_ambilight
       sorting_weight: 20
   - platform: template
-    name: "Ambilight smoothing cut"
-    id: stream_smoothing_cut
+    name: "Ambilight cut detection"
     entity_category: config
-    unit_of_measurement: "%"
-    min_value: 0
-    max_value: 100
-    step: 5
-    initial_value: 20
-    optimistic: true
-    restore_value: true
     web_server:
       sorting_group_id: grp_ambilight
       sorting_weight: 30
+    id: ambilight_cut_detection
+    optimistic: true
+    restore_value: true
+    initial_value: 5
+    min_value: 0
+    max_value: 10
+    step: 1
+    on_value:
+      - lambda: esphome::ww_virtual::compositor.set_cut_detection(x);
+  - platform: template
+    name: "Ambilight cut boost"
+    entity_category: config
+    web_server:
+      sorting_group_id: grp_ambilight
+      sorting_weight: 40
+    id: ambilight_cut_boost
+    optimistic: true
+    restore_value: true
+    initial_value: 8
+    min_value: 0
+    max_value: 10
+    step: 1
+    on_value:
+      - lambda: esphome::ww_virtual::compositor.set_cut_boost(x / 10.0f);
   - platform: template
     name: "Color: white balance R"
     entity_category: config
@@ -517,7 +549,7 @@ binary_sensor:
       sorting_group_id: grp_status
   - platform: gpio
     id: touch_button
-    name: "Physical button"
+    internal: true
     pin:
       number: ${touch_pin}
       mode: INPUT
@@ -560,6 +592,14 @@ sensor:
       sorting_group_id: grp_status
 
 text_sensor:
+  - platform: template
+    id: physical_button
+    name: "Physical button"
+    icon: mdi:gesture-tap
+    entity_category: diagnostic
+    update_interval: never
+    web_server:
+      sorting_group_id: grp_status
   - platform: template
     id: current_ambilight_source
     name: "Ambilight source"

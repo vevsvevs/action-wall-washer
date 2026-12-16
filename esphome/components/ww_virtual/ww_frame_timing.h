@@ -69,30 +69,53 @@ class FrameCadence {
 
 class SceneCutDetector {
  public:
-  bool observe(const Levels &rgb, bool source_changed) {
-    const size_t zones = rgb.size() / 3;
-    const bool comparable = !source_changed && this->initialized_;
-    size_t changed_zones = 0;
-    if (comparable) {
+  bool observe(const Levels &rgb, bool source_changed, uint8_t sensitivity) {
+    constexpr size_t zones = ZONE_COUNT;
+    bool cut = false;
+    if (sensitivity != 0 && !source_changed && this->initialized_) {
+      float total_change = 0.0f;
+      float sum_squares = 0.0f;
       for (size_t i = 0; i < zones * 3; i += 3) {
         const float delta = std::max({std::abs(rgb[i] - this->previous_[i]),
                                       std::abs(rgb[i + 1] - this->previous_[i + 1]),
                                       std::abs(rgb[i + 2] - this->previous_[i + 2])});
-        changed_zones += delta >= CHANNEL_STEP;
+        total_change += delta;
+        sum_squares += delta * delta;
+      }
+      if (sum_squares > 0.0f) {
+        const float strength = total_change / (255.0f * zones);
+        // Equal changes in k of N zones give coverage k/N. Unequal changes
+        // contribute continuously, without a per-zone threshold.
+        const float coverage = (total_change * total_change) / (zones * sum_squares);
+        // Level 1 starts at 0.5. Each step scales the threshold by 2^(-0.6).
+        const float threshold = exp2f(-1.0f - 0.6f * (sensitivity - 1));
+        cut = strength * coverage >= threshold;
       }
     }
     this->previous_ = rgb;
     this->initialized_ = true;
-    // A cut affects at least half the zones. A moving highlight usually
-    // changes only the zones near its leading and trailing edges.
-    return comparable && changed_zones * 2 >= zones;
+    return cut;
   }
 
  private:
-  static constexpr float CHANNEL_STEP = 32.0f;  // Out of 255, before strip brightness.
   Levels previous_{};
   bool initialized_{false};
 };
+
+struct VideoTiming {
+  uint32_t smoothing_us, interpolation_us;
+};
+
+inline VideoTiming video_timing(float smoothing_ms, uint32_t period, bool first, bool cut, float boost) {
+  float smoothing_us = first ? 0.0f : smoothing_ms * 1000.0f;
+  if (cut) {
+    smoothing_us *= 1.0f - boost;
+    constexpr uint32_t FAST_CUT_PERIOD_US = 8000U;
+    if (period > FAST_CUT_PERIOD_US)
+      period -= static_cast<uint32_t>((period - FAST_CUT_PERIOD_US) * boost + 0.5f);
+  }
+  return {static_cast<uint32_t>(smoothing_us + 0.5f), period};
+}
 
 // RGB targets retain eight fractional bits until the dither step.
 class StripInterpolation {

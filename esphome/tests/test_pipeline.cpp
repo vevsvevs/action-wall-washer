@@ -1,5 +1,6 @@
 #include <cassert>
 #include <iostream>
+#include <string_view>
 #include "../components/ww_virtual/ww_manual.h"
 #include "../components/ww_virtual/ww_pipeline.h"
 #include "../components/ww_virtual/ww_rainbow.h"
@@ -65,6 +66,83 @@ void test_manual_light() {
   assert(staggered.next(input, 23750) == Frame{});
 }
 
+void test_minimum_light() {
+  TouchRamp ramp;
+  for (float initial : {0.005f, 0.1f, 1.0f}) {
+    ramp.start(0, initial, false, false);
+    assert(ramp.level(0) >= MIN_TOUCH_BRIGHTNESS);
+    assert(ramp.level(3000) == 3.0f / 255.0f && !ramp.moving(3000));
+    assert(std::round(ramp.level(3000) * 255) == 3);
+  }
+  ramp.start(0, 0.005f, true, false);
+  assert(ramp.level(0) == MIN_TOUCH_BRIGHTNESS && ramp.moving(0));
+
+  // Return from three different UDP colors with uneven worker ticks. Once
+  // settled, no channel should pulse in unison across the entire fixture.
+  for (const auto &rgb : MANUAL_SHADES) {
+    PipelineFixture fixture;
+    RenderInput input;
+    input.power = 1;
+    input.source = Source::UDP;
+    input.target[1] = 1;
+    input.target[4] = 30;
+    input.target[7] = 31;
+    fixture.next(input, 0);
+    fixture.next(input, 300000);
+    input.source = Source::MANUAL;
+    input.target = manual_levels(rgb, MIN_TOUCH_BRIGHTNESS);
+    std::array<unsigned, 9> sums{};
+    constexpr unsigned ticks = 8000;
+    for (unsigned t = 0; t < 200 + ticks; ++t) {
+      const auto frame = fixture.next(input, 301250 + t * 1250 + (t % 5) * 61);
+      if (t < 200) continue;
+      for (size_t c = 0; c < 3; ++c) {
+        const int sum = frame[c] + frame[c + 3] + frame[c + 6];
+        assert(std::abs(sum - 3.0f * std::round(input.target[c] * 4) / 4) < 1);
+      }
+      for (size_t i = 0; i < frame.size(); ++i) sums[i] += frame[i];
+    }
+    for (size_t i = 0; i < sums.size(); ++i)
+      assert(sums[i] == std::round(input.target[i] * 4) * (ticks / 4));
+  }
+}
+
+void test_scene_cuts() {
+  SceneCutDetector cuts;
+  Levels levels{};
+  assert(!cuts.observe(levels, false, 5));
+  levels[0] = 100;
+  assert(!cuts.observe(levels, false, 5));  // Local change only.
+  levels[3] = 80;
+  levels[6] = 100;
+  assert(cuts.observe(levels, false, 5));
+  assert(!cuts.observe(levels, false, 5));
+  levels.fill(255);
+  assert(!cuts.observe(levels, true, 10));
+  levels.fill(0);
+  assert(!cuts.observe(levels, false, 0));
+  assert(!cuts.observe(levels, false, 10));
+  // A uniform change of 25 is below the old fixed threshold of 32.
+  levels.fill(25);
+  assert(cuts.observe(levels, false, 5));
+  levels.fill(0);
+  assert(!cuts.observe(levels, false, 4));
+  levels.fill(127.5f);
+  assert(cuts.observe(levels, false, 1));
+
+  auto timing = video_timing(45, 20000, false, true, 0.8f);
+  assert(timing.smoothing_us == 9000 && timing.interpolation_us == 10400);
+  timing = video_timing(45, 20000, false, true, 1);
+  assert(timing.smoothing_us == 0 && timing.interpolation_us == 8000);
+  timing = video_timing(45, 20000, false, true, 0);
+  assert(timing.smoothing_us == 45000 && timing.interpolation_us == 20000);
+  timing = video_timing(45, 20000, false, false, 1);
+  assert(timing.smoothing_us == 45000 && timing.interpolation_us == 20000);
+  assert(video_timing(45, 5000, false, true, 1).interpolation_us == 5000);
+  assert(video_timing(45, 0, false, true, 1).interpolation_us == 0);
+  assert(video_timing(45, 20000, true, false, 1).smoothing_us == 0);
+}
+
 void test_udp() {
   UdpActivity signal;
   signal.packet(10);
@@ -94,16 +172,6 @@ void test_udp() {
   assert(cadence.period() == 10000);
   cadence.observe_udp(2000000, 1);
   assert(cadence.period() == 0);
-
-  SceneCutDetector cuts;
-  Levels levels{};
-  assert(!cuts.observe(levels, true));
-  levels[0] = 100;
-  assert(!cuts.observe(levels, false));
-  levels[3] = 80;
-  levels[6] = 100;
-  assert(cuts.observe(levels, false));
-  assert(!cuts.observe(levels, false));
 
   UdpColor color;
   color.set_balance(2, 1.0f);
@@ -231,6 +299,8 @@ void test_source_and_effects() {
 
 int main() {
   test_manual_light();
+  test_minimum_light();
+  test_scene_cuts();
   test_udp();
   test_source_and_effects();
 
@@ -254,6 +324,13 @@ int main() {
   const auto rainbow_half = rainbow_zones(RAINBOW_PERIOD_MS / 2);
   assert(rainbow_half[0] == 0.0f && rainbow_half[1] == 255.0f && rainbow_half[2] == 255.0f);
   assert(rainbow_zones(RAINBOW_PERIOD_MS) == rainbow_start);
+
+  assert(std::string_view(gesture_name(TouchAction::ON)) == "Single");
+  assert(std::string_view(gesture_name(TouchAction::NEXT_SHADE)) == "Single");
+  assert(std::string_view(gesture_name(TouchAction::OFF)) == "Double");
+  assert(std::string_view(gesture_name(TouchAction::RAMP_UP)) == "Long");
+  assert(std::string_view(gesture_name(TouchAction::RAMP_DOWN)) == "Long");
+  assert(!gesture_name(TouchAction::RAMP_END) && !gesture_name(TouchAction::NONE));
 
   TouchGestures touch;
   auto event = [&](uint32_t t, bool press, bool on = true) { return touch.update(t, press, on); };

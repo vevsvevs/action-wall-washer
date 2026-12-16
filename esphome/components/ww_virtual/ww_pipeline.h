@@ -127,6 +127,10 @@ class StripRenderer {
       if (fade_power_)
         blend = blend * blend * blend * (blend * (blend * 6.0f - 15.0f) + 10.0f);
     } else {
+      // A fade from different UDP colors advances each zone's error differently.
+      // Restore staggered phases once all three zones share the manual target.
+      if (fade_duration_ && target.on && target.source == Source::MANUAL && target.dither)
+        reset_error(true);
       fade_duration_ = 0;
     }
 

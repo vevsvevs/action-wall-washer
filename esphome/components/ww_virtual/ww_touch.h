@@ -8,6 +8,21 @@ namespace esphome::ww_virtual {
 
 enum class TouchAction { NONE, ON, OFF, RAMP_UP, RAMP_DOWN, RAMP_END, NEXT_SHADE };
 
+inline const char *gesture_name(TouchAction action) {
+  switch (action) {
+    case TouchAction::ON:
+    case TouchAction::NEXT_SHADE:
+      return "Single";
+    case TouchAction::OFF:
+      return "Double";
+    case TouchAction::RAMP_UP:
+    case TouchAction::RAMP_DOWN:
+      return "Long";
+    default:
+      return nullptr;
+  }
+}
+
 class TouchGestures {
  public:
   static constexpr uint32_t RAMP_HOLD_MS = 350;
@@ -70,14 +85,16 @@ class TouchGestures {
   bool waiting_for_second_{false}, began_on_{false}, next_ramp_up_{true};
 };
 
-inline constexpr float MIN_TOUCH_BRIGHTNESS = 0.005f;
+// Home Assistant rounds brightness_pct=1 to round(255 / 100) before sending it.
+inline constexpr float MIN_TOUCH_BRIGHTNESS = 3.0f / 255.0f;
 inline constexpr float MIN_STREAM_BRIGHTNESS = 0.05f;
 
 class TouchRamp {
  public:
   void start(uint32_t now, float initial, bool brighter, bool stream) {
     started_ = now;
-    initial_ = std::isfinite(initial) ? std::clamp(initial, 0.0f, 1.0f) : 1.0f;
+    const float minimum = stream ? MIN_STREAM_BRIGHTNESS : MIN_TOUCH_BRIGHTNESS;
+    initial_ = std::isfinite(initial) ? std::clamp(initial, minimum, 1.0f) : 1.0f;
     step_ = brighter ? 0.0004375f : -0.0004375f;
     stream_ = stream;
     active_ = true;
@@ -85,7 +102,7 @@ class TouchRamp {
 
   float level(uint32_t now) const {
     const float minimum = stream_ ? MIN_STREAM_BRIGHTNESS : MIN_TOUCH_BRIGHTNESS;
-    return std::clamp(initial_ + float(now - started_) * step_, std::min(initial_, minimum), 1.0f);
+    return std::clamp(initial_ + float(now - started_) * step_, minimum, 1.0f);
   }
   bool active() const { return active_; }
   bool moving(uint32_t now) const { return active_ && level(now) != level(now + 1U); }

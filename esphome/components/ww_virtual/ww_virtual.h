@@ -129,8 +129,11 @@ class Compositor {
 
   UdpColor &udp_color() { return udp_color_; }
 
+  void set_cut_detection(uint8_t sensitivity) { cut_detection_ = std::min<uint8_t>(sensitivity, 10); }
+  void set_cut_boost(float fraction) { cut_boost_ = std::clamp(fraction, 0.0f, 1.0f); }
+
   void service(VirtualOutput &output, light::LightState &light,
-               bool wifi_up, float filter_ms, float cut_percent, bool interpolate, float stream_brightness,
+               bool wifi_up, float filter_ms, bool interpolate, float stream_brightness,
                uint32_t transition_us, float manual_brightness, bool adjusting, bool manual_dither, uint16_t hz) {
     const uint32_t now = esphome::millis();
     const auto index = light.get_current_effect_index();
@@ -154,15 +157,17 @@ class Compositor {
       const bool retune = udp_color_.dirty();
       if (received || source_changed || retune) {
         udp_levels_ = udp_color_.apply(rgb_);
-        scene_cut_ = cuts_.observe(udp_levels_, source_changed || retune);
+        first_video_frame_ = source_changed;
+        scene_cut_ = cuts_.observe(udp_levels_, source_changed || retune, cut_detection_);
+        if (scene_cut_) ESP_LOGI("ww_virtual", "Ambilight cut detected (UDP RAW)");
       }
       input.target = udp_levels_;
       input.gain = std::isfinite(stream_brightness) ? std::clamp(stream_brightness, 0.0f, 1.0f) : 1.0f;
       const float filter = std::isfinite(filter_ms) ? std::clamp(filter_ms, 0.0f, 500.0f) : 45.0f;
-      const float cut = std::isfinite(cut_percent) ? std::clamp(cut_percent * 0.01f, 0.0f, 1.0f) : 0.2f;
-      input.smoothing_us = static_cast<uint32_t>(filter * 1000.0f * (scene_cut_ ? cut : 1.0f) + 0.5f);
-      input.interpolation_us = interpolate ? cadence_.period() : 0U;
-      if (scene_cut_ && cut < 1.0f) input.interpolation_us = std::min<uint32_t>(input.interpolation_us, 8000U);
+      const auto timing = video_timing(filter, interpolate ? cadence_.period() : 0U,
+                                       first_video_frame_, scene_cut_, cut_boost_);
+      input.smoothing_us = timing.smoothing_us;
+      input.interpolation_us = timing.interpolation_us;
     } else {
       output.capture(input, light, input.source == Source::EFFECT, manual_brightness);
     }
@@ -256,7 +261,10 @@ class Compositor {
   Source source_{Source::MANUAL};
   uint32_t source_changed_ms_{0}, power_request_ms_{0}, last_open_{0}, timeout_ms_{1000};
   uint16_t port_{5568};
-  bool fade_window_{false}, scene_cut_{false}, tried_open_{false};
+  float cut_boost_{0.8f};
+  uint8_t cut_detection_{5};
+  bool first_video_frame_{false}, scene_cut_{false};
+  bool fade_window_{false}, tried_open_{false};
   bool armed_{false}, requested_on_{false}, fast_power_off_{false};
   Frame rgb_{};
   Levels udp_levels_{};
