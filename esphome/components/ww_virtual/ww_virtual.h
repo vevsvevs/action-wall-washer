@@ -134,7 +134,7 @@ class Compositor {
 
   void service(VirtualOutput &output, light::LightState &light,
                bool wifi_up, float filter_ms, bool interpolate, float stream_brightness,
-               uint32_t transition_us, float manual_brightness, bool adjusting, bool manual_dither, uint16_t hz) {
+               uint32_t transition_us, float manual_brightness, bool adjusting, bool manual_dither, bool ambilight_dither) {
     const uint32_t now = esphome::millis();
     const auto index = light.get_current_effect_index();
     const bool ambilight = index != 0 && index == light.get_effect_index("Ambilight", 9);
@@ -151,6 +151,7 @@ class Compositor {
     input.power = fast_power_off_ ? 0.0f : light.current_values.get_state();
     input.source = select_source(ambilight, activity_.active(), index != 0);
     input.manual_dither = manual_dither;
+    input.ambilight_dither = ambilight_dither;
     input.source_transition_us = transition_us;
     const bool source_changed = input.source != source_;
     if (input.source == Source::UDP) {
@@ -164,7 +165,7 @@ class Compositor {
       input.target = udp_levels_;
       input.gain = std::isfinite(stream_brightness) ? std::clamp(stream_brightness, 0.0f, 1.0f) : 1.0f;
       const float filter = std::isfinite(filter_ms) ? std::clamp(filter_ms, 0.0f, 500.0f) : 45.0f;
-      const auto timing = video_timing(filter, interpolate ? cadence_.period() : 0U,
+      const auto timing = video_timing(filter, OUTPUT_LIMITS.interpolation() && interpolate ? cadence_.period() : 0U,
                                        first_video_frame_, scene_cut_, cut_boost_);
       input.smoothing_us = timing.smoothing_us;
       input.interpolation_us = timing.interpolation_us;
@@ -177,16 +178,19 @@ class Compositor {
       light.set_default_transition_length(default_transition);
 
     if (source_changed) {
-      fade_window_ = source_ == Source::UDP && input.source == Source::MANUAL && input.power > 0;
+      fade_window_ = input.power > 0 && (input.source == Source::UDP ||
+                                        (source_ == Source::UDP && input.source == Source::MANUAL));
       source_changed_ms_ = now;
       source_ = input.source;
     }
     if (fade_window_ && now - source_changed_ms_ > transition_us / 1000U + 12U)
       fade_window_ = false;
-    const bool power_fade = fast_power_off_ && now - power_request_ms_ <= MANUAL_TRANSITION_MS + 12U;
-    const bool timed = power_fade || (input.power > 0 && (input.source != Source::MANUAL || manual_dither ||
-                                                       light.is_transitioning() || adjusting || fade_window_));
-    wire_.submit(input, hz, timed);
+    // Keep ticks for fades even when all video processing is switched off.
+    const bool power_fade = (fast_power_off_ || requested_on_) &&
+                            now - power_request_ms_ <= MANUAL_TRANSITION_MS + 12U;
+    const bool timed = power_fade || (input.power > 0 && (input.dither_enabled() || input.smoothing_us ||
+        input.interpolation_us || light.is_transitioning() || adjusting || fade_window_));
+    wire_.submit(input, timed);
     wire_.log_stats(now);
   }
 
@@ -198,7 +202,6 @@ class Compositor {
     if (source_ == Source::EFFECT) return "Effect";
     return armed_ ? "Light (Ambilight standby)" : "Light";
   }
-  Frame last_frame() const { return wire_.last_frame(); }
 
  private:
   bool poll_(uint32_t now, bool wifi_up, bool armed) {

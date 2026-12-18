@@ -186,6 +186,9 @@ bool send_frame(const Frame &frame) {
 
 void StripOutput::setup() {
   if (ready_) return;
+  ESP_LOGI(TAG, "Strip: %u zones, automatic render clock %u Hz, dithering available: %s, interpolation available: %s",
+           unsigned(ZONE_COUNT), unsigned(OUTPUT_LIMITS.hz), YESNO(OUTPUT_LIMITS.dithering()),
+           YESNO(OUTPUT_LIMITS.interpolation()));
   setup_spi();
   const auto output_priority = std::min<UBaseType_t>(uxTaskPriorityGet(nullptr) + 1U, configMAX_PRIORITIES - 1);
   ready_ = xTaskCreate([](void *self) { static_cast<StripOutput *>(self)->run_(); },
@@ -230,9 +233,9 @@ void StripOutput::configure_timer_(uint32_t period) {
   portEXIT_CRITICAL();
 }
 
-void StripOutput::submit(const RenderInput &input, uint16_t hz, bool timed) {
+void StripOutput::submit(const RenderInput &input, bool timed) {
   if (!ready_) return;
-  const uint32_t period = timed ? period_for_rate(hz) : 0U;
+  const uint32_t period = timed ? OUTPUT_LIMITS.period_us() : 0U;
   const bool period_changed = period != prepared_period_;
   if (!period_changed && last_input_ == input) return;
   const uint32_t start = wire_micros();
@@ -248,11 +251,6 @@ void StripOutput::submit(const RenderInput &input, uint16_t hz, bool timed) {
   }
   // With the clock running, the next tick consumes the latest target.
   if (period == 0 || period_changed) xTaskNotifyGive(worker_task);
-}
-
-Frame StripOutput::last_frame() const {
-  const InterruptLock lock;
-  return last_frame_;
 }
 
 void StripOutput::run_() {
@@ -314,10 +312,7 @@ void StripOutput::run_() {
     wire_end = wire_micros();
     {
       const InterruptLock lock;
-      if (valid) {
-        ++frames_;
-        last_frame_ = frame;
-      }
+      if (valid) ++frames_;
       if (!valid || (was_dma && !dma_ready)) ++faults_;
     }
     if (valid)

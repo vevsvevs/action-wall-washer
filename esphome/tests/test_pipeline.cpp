@@ -304,11 +304,26 @@ int main() {
   test_udp();
   test_source_and_effects();
 
-  assert(period_for_rate(0) == 3333);
-  assert(period_for_rate(300) == 3333);
-  assert(period_for_rate(400) == 2500);
-  assert(period_for_rate(800) == 1250);
-  assert(period_for_rate(1000) == 1250);
+  static_assert(OUTPUT_LIMITS.hz == 800 && OUTPUT_LIMITS.period_us() == 1250);
+  static_assert(output_limits(28).hz == 700);
+  static_assert(output_limits(65).dithering() && !output_limits(66).dithering());
+  static_assert(output_limits(163).interpolation() && !output_limits(164).interpolation());
+  RenderInput options;
+  options.power = 1;
+  options.ambilight_dither = false;
+  assert(prepare_frame(options).dither);
+  options.source = Source::EFFECT;
+  assert(!prepare_frame(options).dither);
+  options.source = Source::UDP;
+  options.smoothing_us = 45000;
+  options.interpolation_us = 16667;
+  auto frame = prepare_frame(options);
+  assert(!frame.dither && frame.smoothing_us == 45000 && frame.interpolation_us == 16667);
+  options.ambilight_dither = true;
+  options.manual_dither = false;
+  assert(prepare_frame(options).dither);
+  options.source = Source::MANUAL;
+  assert(!prepare_frame(options).dither);
 
   int8_t error = 0;
   assert(strip_output_level(31, true, error) == 0);

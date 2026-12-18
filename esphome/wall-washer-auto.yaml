@@ -5,7 +5,6 @@ substitutions:
   source_transition_ms: "250"
   ambilight_smoothing_ms: "45"
   ambilight_gamma: "1.3"
-  dither_frequency_hz: "800"
   udp_port: "5568"
   udp_timeout_ms: "1000"
 
@@ -14,7 +13,7 @@ esphome:
   name_add_mac_suffix: true
   project:
     name: vevsvevs.action-wall-washer
-    version: "1.1.2"
+    version: "1.1.3"
   min_version: 2026.11.1
   loop_interval: 2ms
   on_boot:
@@ -101,7 +100,7 @@ esphome:
               id(stream_smoothing).state, id(stream_interpolation).state,
               udp_brightness, ${source_transition_ms}U * 1000U,
               manual_brightness, touch_ramp.moving(now), id(manual_dithering).state,
-              ${dither_frequency_hz});
+              id(stream_dithering).state);
 
 
 external_components:
@@ -152,9 +151,12 @@ web_server:
     - id: grp_color
       name: Color
       sorting_weight: 30
+    - id: grp_sensors
+      name: Sensors
+      sorting_weight: 70
     - id: grp_status
       name: Diagnostics
-      sorting_weight: 40
+      sorting_weight: 80
 
 light:
   - platform: ww_virtual
@@ -540,13 +542,18 @@ switch:
     restore_mode: RESTORE_DEFAULT_ON
     web_server:
       sorting_group_id: grp_ambilight
+      sorting_weight: 50
+  - platform: template
+    name: "Ambilight dithering"
+    id: stream_dithering
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    web_server:
+      sorting_group_id: grp_ambilight
+      sorting_weight: 60
 
 binary_sensor:
-  - platform: status
-    name: "Online"
-    entity_category: diagnostic
-    web_server:
-      sorting_group_id: grp_status
   - platform: gpio
     id: touch_button
     internal: true
@@ -578,28 +585,17 @@ sensor:
       return fps;
     web_server:
       sorting_group_id: grp_status
-  - platform: wifi_signal
-    name: "Wi-Fi signal"
-    update_interval: 60s
-    entity_category: diagnostic
-    web_server:
-      sorting_group_id: grp_status
-  - platform: uptime
-    name: "Uptime"
-    update_interval: 60s
-    entity_category: diagnostic
-    web_server:
-      sorting_group_id: grp_status
+      sorting_weight: 40
 
 text_sensor:
   - platform: template
     id: physical_button
     name: "Physical button"
     icon: mdi:gesture-tap
-    entity_category: diagnostic
     update_interval: never
     web_server:
-      sorting_group_id: grp_status
+      sorting_group_id: grp_sensors
+      sorting_weight: 10
   - platform: template
     id: current_ambilight_source
     name: "Ambilight source"
@@ -613,40 +609,19 @@ text_sensor:
       return {source};
     web_server:
       sorting_group_id: grp_status
-  - platform: template
-    id: average_color
-    name: "Average color"
-    entity_category: diagnostic
-    disabled_by_default: true
-    update_interval: 2s
-    lambda: |-
-      using namespace esphome::ww_virtual;
-      const auto frame = compositor.last_frame();
-      std::array<unsigned, 3> sum{};
-      for (size_t i = 0; i < frame.size(); ++i)
-        sum[i % 3] += frame[i];
-      static std::array<unsigned, 3> published{};
-      int delta = 0;
-      for (size_t c = 0; c < sum.size(); ++c) {
-        sum[c] /= ZONE_COUNT;
-        delta += std::abs(int(sum[c]) - int(published[c]));
-      }
-      if (id(average_color).has_state() && delta < 6) return {};
-      published = sum;
-      char rgb[8];
-      snprintf(rgb, sizeof(rgb), "#%02X%02X%02X", sum[0], sum[1], sum[2]);
-      return {rgb};
-    web_server:
-      sorting_group_id: grp_status
-  - platform: wifi_info
-    ip_address:
-      name: "IP address"
-    mac_address:
-      name: "MAC address"
 
 button:
-  - platform: restart
-    name: "Restart"
-    entity_category: diagnostic
+  - platform: factory_reset
+    id: do_factory_reset
+    name: "Reset (incl. Wi-Fi)"
+    disabled_by_default: true
     web_server:
       sorting_group_id: grp_status
+      sorting_weight: 100
+    entity_category: diagnostic
+  - platform: restart
+    name: "Restart"
+    web_server:
+      sorting_group_id: grp_status
+      sorting_weight: 90
+    entity_category: diagnostic
