@@ -1,4 +1,5 @@
 #include "output.h"
+#include "input_activity.h"
 
 // Worker, timer and clock handling adapted from matiserv's Sync Box
 // (MIT; see LICENSE). SPI symbols match ESPHome's BK7238 driver.
@@ -38,6 +39,7 @@ StaticSemaphore_t done_storage;
 SemaphoreHandle_t dma_done = nullptr;
 alignas(4) std::array<uint8_t, WIRE_BYTES> wire{};
 bool dma_ready = false;
+Strikes dma_strikes;
 
 void write_reg(uint32_t addr, uint32_t value) { *reinterpret_cast<volatile uint32_t *>(uintptr_t(addr)) = value; }
 
@@ -155,7 +157,7 @@ bool send_frame(const Frame &frame) {
     success = (irq || (REG_READ(SPI_STAT) & TX_FINISH_INT)) && wait_wire_done(start, wire_micros);
     channel.param = 0;
     gdma_ctrl(CMD_GDMA_SET_DMA_ENABLE, &channel);
-    if (!irq || !success) {
+    if (dma_strikes.out(irq && success)) {
       gdma_ctrl(CMD_GDMA_CFG_FIN_INT_ENABLE, &channel);
       dma_ready = false;
     }
@@ -197,6 +199,7 @@ void StripOutput::setup() {
     ESP_LOGE(TAG, "Could not start strip output task");
     return;
   }
+  xTaskNotifyGive(worker_task);  // black at once, whatever the zones showed at power-up
   ESP_LOGI(TAG, "P16 SPI %s, strip task priority=%u", dma_ready ? "DMA" : "FIFO", unsigned(output_priority));
 }
 

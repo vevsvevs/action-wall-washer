@@ -10,6 +10,7 @@ substitutions:
   ambilight_gamma: "1.3"
   source_transition_ms: "250"
   udp_port: "5568"
+  udp_from: "0.0.0.0"  # only accept colors from this address; 0.0.0.0 = anyone on the network
   udp_timeout_ms: "1000"
 
   # Touch button
@@ -84,6 +85,7 @@ web_server:
 wall_washer:
   id: washer
   udp_port: ${udp_port}
+  udp_from: ${udp_from}
   udp_timeout: ${udp_timeout_ms}ms
   source_transition: ${source_transition_ms}ms
   touch_button: touch_button

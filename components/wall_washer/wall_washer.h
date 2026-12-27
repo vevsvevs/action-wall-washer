@@ -13,6 +13,7 @@
 #include "esphome/core/hal.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
+#include "input_activity.h"
 #include "manual.h"
 #include "output.h"
 #include "rainbow.h"
@@ -134,6 +135,8 @@ class WallWasher final : public Component {
     timeout_ms_ = timeout_ms;
     transition_us_ = transition_ms * 1000U;
   }
+  // Only this address may send colors. Not set: everybody on the network.
+  void set_udp_from(const char *address) { from_ = inet_addr(address); }
   void set_touch(binary_sensor::BinarySensor *button, text_sensor::TextSensor *gesture) {
     button_ = button;
     gesture_ = gesture;
@@ -181,6 +184,7 @@ class WallWasher final : public Component {
 
   std::unique_ptr<socket::Socket> socket_;
   UdpActivity activity_;
+  StreamWait wait_;
   FrameCadence cadence_;
   SceneCutDetector cuts_;
   UdpColor udp_color_;
@@ -188,6 +192,7 @@ class WallWasher final : public Component {
   Source source_{Source::MANUAL};
   uint32_t source_changed_ms_{0}, power_request_ms_{0}, last_open_{0}, timeout_ms_{1000};
   uint16_t port_{5568};
+  uint32_t from_{0};
   float cut_boost_{0.8f};
   uint8_t cut_detection_{5};
   bool first_video_frame_{false}, scene_cut_{false};

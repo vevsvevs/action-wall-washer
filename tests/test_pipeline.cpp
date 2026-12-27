@@ -297,7 +297,49 @@ void test_source_and_effects() {
   assert(fixture.next(input, 758750) == Frame{});
 }
 
+void test_waiting_for_stream() {
+  // Switched on for a stream: dark until it is there.
+  StreamWait wait;
+  assert(wait.dark(1000, true, true, false, true));
+  assert(wait.dark(1050, false, true, false, true));
+  assert(!wait.dark(1066, false, true, true, true));
+  assert(!wait.dark(9000, false, true, false, true));  // The stream stopped later: no waiting.
+  // No stream comes: show the light after all.
+  assert(wait.dark(20000, true, true, false, true));
+  assert(wait.dark(20599, false, true, false, true));
+  assert(!wait.dark(20600, false, true, false, true));
+  // After a power cut Wi-Fi needs a few seconds.
+  StreamWait boot;
+  assert(boot.dark(0, true, true, false, false));
+  assert(boot.dark(4000, false, true, false, false));
+  assert(boot.dark(4100, false, true, false, true));
+  assert(boot.dark(4699, false, true, false, true));
+  assert(!boot.dark(4700, false, true, false, true));
+  // Never forever, also when the clock wraps, and not for a light without a stream.
+  assert(boot.dark(0xfffffff0U, true, true, false, false));
+  assert(boot.dark(5000, false, true, false, false));
+  assert(!boot.dark(15000, false, true, false, false));
+  assert(!boot.dark(100, true, false, false, true));
+
+  Strikes strikes;
+  assert(!strikes.out(false) && !strikes.out(false) && !strikes.out(true));
+  assert(!strikes.out(false) && !strikes.out(false) && strikes.out(false));
+
+  // Dark while waiting, then up to the stream without a trace of the saved color.
+  PipelineFixture fixture;
+  RenderInput input;
+  input.target.fill(255);
+  assert(fixture.next(input, 0) == Frame{});
+  assert(fixture.next(input, 50000) == Frame{});
+  input.power = 1.0f;
+  input.source = Source::UDP;
+  input.target.fill(40);
+  for (uint32_t t = 51250; t < 400000; t += 1250) assert(fixture.next(input, t)[0] <= 40);
+  assert(fixture.next(input, 400000)[0] == 40);
+}
+
 int main() {
+  test_waiting_for_stream();
   test_manual_light();
   test_minimum_light();
   test_scene_cuts();

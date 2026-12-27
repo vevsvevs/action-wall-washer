@@ -72,16 +72,19 @@ void WallWasher::render_(uint32_t now, light::LightState &light, float manual_br
   const auto index = light.get_current_effect_index();
   const bool ambilight = index != 0 && index == light.get_effect_index("Ambilight", 9);
   const bool requested_on = light.remote_values.is_on();
+  const bool switched_on = requested_on && !requested_on_;
   if (requested_on != requested_on_) {
     fast_power_off_ = !requested_on && source_ != Source::MANUAL;
     power_request_ms_ = now;
     requested_on_ = requested_on;
   }
   armed_ = ambilight;
-  const bool received = poll_(now, wifi::global_wifi_component->is_connected(), ambilight && requested_on);
+  const bool wifi_up = wifi::global_wifi_component->is_connected();
+  const bool received = poll_(now, wifi_up, ambilight && requested_on);
 
   RenderInput input;
-  input.power = fast_power_off_ ? 0.0f : light.current_values.get_state();
+  const bool waiting = wait_.dark(now, switched_on, ambilight && requested_on, activity_.active(), wifi_up);
+  input.power = fast_power_off_ || waiting ? 0.0f : light.current_values.get_state();
   input.source = select_source(ambilight, activity_.active(), index != 0);
   input.manual_dither = light_dithering_->state;
   input.ambilight_dither = dithering_->state;
@@ -130,13 +133,6 @@ void WallWasher::render_(uint32_t now, light::LightState &light, float manual_br
 }
 
 bool WallWasher::poll_(uint32_t now, bool wifi_up, bool armed) {
-  if (!wifi_up) {
-    activity_.reset();
-    cadence_ = {};
-    socket_.reset();
-    tried_open_ = false;
-    return false;
-  }
   if (armed) {
     const bool was_active = activity_.active();
     activity_.expire(now, timeout_ms_);
@@ -144,6 +140,11 @@ bool WallWasher::poll_(uint32_t now, bool wifi_up, bool armed) {
   } else {
     activity_.reset();
     cadence_ = {};
+  }
+  if (!wifi_up) {  // a short interruption keeps the last color, until the timeout
+    socket_.reset();
+    tried_open_ = false;
+    return false;
   }
 
   if (!socket_ && (!tried_open_ || now - last_open_ >= 5000U)) {
@@ -156,8 +157,11 @@ bool WallWasher::poll_(uint32_t now, bool wifi_up, bool armed) {
   std::array<uint8_t, Frame{}.size() + 1> packet{};
   uint32_t received = 0;
   for (unsigned attempt = 0; attempt < 12; ++attempt) {
-    const auto size = socket_->read(packet.data(), packet.size());
+    sockaddr_in from{};
+    socklen_t from_size = sizeof(from);
+    const auto size = socket_->recvfrom(packet.data(), packet.size(), reinterpret_cast<sockaddr *>(&from), &from_size);
     if (size < 0) break;
+    if (from_ != 0 && from.sin_addr.s_addr != from_) continue;  // somebody else on the network
     if (!armed || static_cast<size_t>(size) != rgb_.size()) continue;
     std::copy_n(packet.begin(), rgb_.size(), rgb_.begin());
     activity_.packet(now);

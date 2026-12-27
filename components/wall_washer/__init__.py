@@ -18,6 +18,7 @@ CONFIG_SCHEMA = cv.All(
         {
             cv.GenerateID(): cv.declare_id(WallWasher),
             cv.Optional("udp_port", default=5568): cv.port,
+            cv.Optional("udp_from"): cv.ipv4address,
             cv.Optional("udp_timeout", default="1s"): cv.positive_time_period_milliseconds,
             cv.Optional("source_transition", default="250ms"): cv.positive_time_period_milliseconds,
             cv.Required("touch_button"): cv.use_id(binary_sensor.BinarySensor),
@@ -42,6 +43,8 @@ async def to_code(config):
     hub = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(hub, config)
     cg.add(hub.set_udp(config["udp_port"], config["udp_timeout"], config["source_transition"]))
+    if "udp_from" in config:
+        cg.add(hub.set_udp_from(str(config["udp_from"])))
     button = await cg.get_variable(config["touch_button"])
     gesture = await cg.get_variable(config["gesture_sensor"])
     cg.add(hub.set_touch(button, gesture))
