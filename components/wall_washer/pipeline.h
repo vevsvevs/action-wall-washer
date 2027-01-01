@@ -3,27 +3,16 @@
 // UDP activity and render flow adapted from action-hdmi-syncbox
 // (Copyright (c) 2026 matiserv, MIT; see LICENSE).
 #include "frame_timing.h"
-#include "input_activity.h"
 #include "strip_dither.h"
 
 namespace esphome::wall_washer {
 
 inline constexpr uint32_t MANUAL_TRANSITION_MS = 250;
 
-// Same BK7238 budget as Sync Box. The three physical zones are fixed here.
-struct OutputLimits {
-  uint32_t hz;
-  constexpr bool dithering() const { return hz >= 300U; }
-  constexpr bool interpolation() const { return hz >= 120U; }
-  constexpr uint32_t period_us() const { return (1000000U + hz / 2U) / hz; }
-};
-
-constexpr OutputLimits output_limits(uint32_t zones) {
-  return {std::min<uint32_t>(800U, 19600U / zones)};
-}
-
-static_assert(ZONE_COUNT > 0 && ZONE_COUNT <= 19600);
-inline constexpr auto OUTPUT_LIMITS = output_limits(ZONE_COUNT);
+// The Wall Washer has a fixed three-zone strip.
+static_assert(ZONE_COUNT == 3);
+inline constexpr uint32_t OUTPUT_HZ = 800;
+inline constexpr uint32_t OUTPUT_PERIOD_US = 1000000U / OUTPUT_HZ;
 
 enum class Source : uint8_t { MANUAL, UDP, EFFECT };
 
@@ -41,7 +30,7 @@ struct RenderInput {
   bool manual_dither{true}, ambilight_dither{true};
 
   bool dither_enabled() const {
-    return OUTPUT_LIMITS.dithering() && (source == Source::MANUAL ? manual_dither : ambilight_dither);
+    return source == Source::MANUAL ? manual_dither : ambilight_dither;
   }
 
   bool operator==(const RenderInput &other) const {
@@ -58,6 +47,12 @@ struct PreparedFrame {
   Source source{Source::MANUAL};
   bool on{false}, dither{false};
 
+  // Only fractional codes need repeated writes once the light has settled.
+  bool needs_dithering() const {
+    return on && dither && std::any_of(levels.begin(), levels.end(),
+                                      [](uint16_t level) { return strip_quarters(level) % 4U != 0; });
+  }
+
   bool same_target(const PreparedFrame &other) const {
     return levels == other.levels && smoothing_us == other.smoothing_us && interpolation_us == other.interpolation_us;
   }
@@ -73,11 +68,14 @@ inline PreparedFrame prepare_frame(const RenderInput &input) {
 
   if (input.source == Source::UDP) {
     frame.smoothing_us = input.smoothing_us;
-    frame.interpolation_us = OUTPUT_LIMITS.interpolation() ? input.interpolation_us : 0U;
+    frame.interpolation_us = input.interpolation_us;
   }
-  for (size_t i = 0; i < frame.levels.size(); ++i)
-    frame.levels[i] = static_cast<uint16_t>(std::clamp(input.target[i] * input.gain * input.power, 0.0f, 255.0f) *
-                                            256.0f + 0.5f);
+  for (size_t i = 0; i < frame.levels.size(); ++i) {
+    const float level = input.target[i] * input.gain * input.power;
+    // Keep an invalid restored channel dark and out of the integer conversion.
+    if (level > 0.0f && std::isfinite(level))
+      frame.levels[i] = static_cast<uint16_t>(std::min(level, 255.0f) * 256.0f + 0.5f);
+  }
   return frame;
 }
 

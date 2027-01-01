@@ -1,6 +1,7 @@
 #include <cassert>
 #include <iostream>
 #include <string_view>
+#include "../components/wall_washer/input_activity.h"
 #include "../components/wall_washer/manual.h"
 #include "../components/wall_washer/pipeline.h"
 #include "../components/wall_washer/rainbow.h"
@@ -144,22 +145,44 @@ void test_scene_cuts() {
 }
 
 void test_udp() {
+  constexpr uint32_t sender = 0xc0a80101;
+  assert(accept_packet(9, sender, 0));
+  assert(accept_packet(9, sender, sender));
+  assert(!accept_packet(9, sender + 1, sender));
+  for (size_t size : {0, 1, 8, 10, 1024})
+    assert(!accept_packet(size, sender, sender));
+
   UdpActivity signal;
-  signal.packet(10);
-  signal.expire(411, 1000);
-  signal.packet(420);
-  assert(!signal.active());
-  signal.packet(500);
-  assert(signal.active());
-  signal.expire(1499, 1000);
-  assert(signal.active());
-  signal.expire(1500, 1000);
-  assert(!signal.active());
-  signal.packet(0xfffffff0U);
-  signal.packet(20);
-  assert(signal.active());
-  signal.reset();
-  assert(!signal.active());
+  auto poll = [&](uint32_t t, uint32_t count = 0, bool connected = true, bool armed = true) {
+    signal.update(t, 1000, armed, connected);
+    if (connected && armed) signal.received(t, t * 1000U, count);
+    return signal.active();
+  };
+  assert(!poll(10, 1));
+  assert(!poll(411, 1));  // Expired candidate must not skew the new period.
+  assert(poll(431, 1));
+  assert(signal.period() == 0);
+  assert(poll(611, 9));
+  assert(signal.period() == 20000);
+  assert(poll(800, 0, false) && signal.period() == 0);
+  assert(poll(1100, 1));  // Reconnect before timeout.
+  assert(poll(2099, 0, false));
+  assert(!poll(2100, 0, false));
+  assert(!poll(2110, 1));
+  assert(!poll(2120, 0, false));  // No acquisition across an outage.
+  assert(!poll(2130, 1));
+  assert(poll(2530, 1));  // Exactly 400 ms is still valid.
+  assert(!poll(2531, 0, false, false));
+  assert(!poll(2532, 2, true, false));
+  assert(poll(2600, 2));  // Two frames may arrive in the same drain.
+  assert(!poll(3600));
+  assert(!poll(0xfffffff0U, 1));
+  assert(poll(20, 1));
+  assert(!poll(1020));
+  signal.received(2000, 2000000, 1);
+  signal.update(2050, 50, true, true);
+  signal.received(2050, 2050000, 1);
+  assert(!signal.active());  // An explicitly shorter timeout also limits acquisition.
 
   assert(select_source(true, false, true) == Source::MANUAL);
   assert(select_source(true, true, true) == Source::UDP);
@@ -304,10 +327,7 @@ int main() {
   test_udp();
   test_source_and_effects();
 
-  static_assert(OUTPUT_LIMITS.hz == 800 && OUTPUT_LIMITS.period_us() == 1250);
-  static_assert(output_limits(28).hz == 700);
-  static_assert(output_limits(65).dithering() && !output_limits(66).dithering());
-  static_assert(output_limits(163).interpolation() && !output_limits(164).interpolation());
+  static_assert(OUTPUT_HZ == 800 && OUTPUT_PERIOD_US == 1250);
   RenderInput options;
   options.power = 1;
   options.ambilight_dither = false;

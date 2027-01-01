@@ -6,6 +6,14 @@
 
 namespace esphome::wall_washer {
 
+// Home Assistant rounds brightness_pct=1 to round(255 / 100) before sending it.
+inline constexpr float MIN_TOUCH_BRIGHTNESS = 3.0f / 255.0f;
+inline constexpr float MIN_STREAM_BRIGHTNESS = 0.05f;
+
+inline constexpr float touch_minimum(bool stream) {
+  return stream ? MIN_STREAM_BRIGHTNESS : MIN_TOUCH_BRIGHTNESS;
+}
+
 enum class TouchAction { NONE, ON, OFF, RAMP_UP, RAMP_DOWN, RAMP_END, NEXT_SHADE };
 
 inline const char *gesture_name(TouchAction action) {
@@ -28,7 +36,7 @@ class TouchGestures {
   static constexpr uint32_t RAMP_HOLD_MS = 350;
   static constexpr uint32_t MULTI_TAP_GAP_MS = 320;
 
-  TouchAction update(uint32_t now, bool pressed, bool light_on) {
+  TouchAction update(uint32_t now, bool pressed, bool light_on, float brightness = 0.5f, bool stream = false) {
     if (!light_on) waiting_for_second_ = false;
     if (state_ == Press::RELEASED) {
       const bool single = waiting_for_second_ && now - released_at_ >= MULTI_TAP_GAP_MS;
@@ -64,6 +72,12 @@ class TouchGestures {
         return TouchAction::NONE;
       }
       state_ = Press::RAMP;
+      // The first hold at full brightness must dim. A remote adjustment can
+      // also leave the next hold pointing into a limit.
+      if (!std::isfinite(brightness) || brightness >= 1.0f)
+        next_ramp_up_ = false;
+      else if (brightness <= touch_minimum(stream))
+        next_ramp_up_ = true;
       const auto action = next_ramp_up_ ? TouchAction::RAMP_UP : TouchAction::RAMP_DOWN;
       next_ramp_up_ = !next_ramp_up_;
       return action;
@@ -85,24 +99,18 @@ class TouchGestures {
   bool waiting_for_second_{false}, began_on_{false}, next_ramp_up_{true};
 };
 
-// Home Assistant rounds brightness_pct=1 to round(255 / 100) before sending it.
-inline constexpr float MIN_TOUCH_BRIGHTNESS = 3.0f / 255.0f;
-inline constexpr float MIN_STREAM_BRIGHTNESS = 0.05f;
-
 class TouchRamp {
  public:
   void start(uint32_t now, float initial, bool brighter, bool stream) {
     started_ = now;
-    const float minimum = stream ? MIN_STREAM_BRIGHTNESS : MIN_TOUCH_BRIGHTNESS;
-    initial_ = std::isfinite(initial) ? std::clamp(initial, minimum, 1.0f) : 1.0f;
+    initial_ = std::isfinite(initial) ? std::clamp(initial, touch_minimum(stream), 1.0f) : 1.0f;
     step_ = brighter ? 0.0004375f : -0.0004375f;
     stream_ = stream;
     active_ = true;
   }
 
   float level(uint32_t now) const {
-    const float minimum = stream_ ? MIN_STREAM_BRIGHTNESS : MIN_TOUCH_BRIGHTNESS;
-    return std::clamp(initial_ + float(now - started_) * step_, minimum, 1.0f);
+    return std::clamp(initial_ + float(now - started_) * step_, touch_minimum(stream_), 1.0f);
   }
   bool active() const { return active_; }
   bool moving(uint32_t now) const { return active_ && level(now) != level(now + 1U); }

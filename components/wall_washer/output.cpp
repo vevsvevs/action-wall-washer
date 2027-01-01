@@ -26,7 +26,6 @@ namespace {
 
 constexpr char TAG[] = "ww_output";
 constexpr uint32_t TIMER = BKTIMER1;
-constexpr uint32_t DMA = GDMA_CHANNEL_4;
 constexpr size_t PADDING = 64;
 constexpr uint32_t RESET_US = 300;
 constexpr uint32_t TX_TIMEOUT_US = 1200;
@@ -34,10 +33,16 @@ constexpr size_t WIRE_BYTES = 2 * PADDING + Frame{}.size() * 8;
 constexpr uint32_t SPI_LENGTH = (WIRE_BYTES << SPI_TX_TRAHS_LEN_POSI) | SPI_TX_FINISH_EN;
 
 TaskHandle_t worker_task = nullptr;
-StaticSemaphore_t done_storage;
-SemaphoreHandle_t dma_done = nullptr;
 alignas(4) std::array<uint8_t, WIRE_BYTES> wire{};
 bool dma_ready = false;
+uint8_t dma_misses = 0;
+
+#if CFG_GENERAL_DMA
+constexpr uint32_t DMA = GDMA_CHANNEL_4;
+constexpr uint8_t DMA_MISS_LIMIT = 3;
+StaticSemaphore_t done_storage;
+SemaphoreHandle_t dma_done = nullptr;
+#endif
 
 void write_reg(uint32_t addr, uint32_t value) { *reinterpret_cast<volatile uint32_t *>(uintptr_t(addr)) = value; }
 
@@ -49,11 +54,13 @@ void notify_timer(UINT8) {
   if (wake != pdFALSE) ::vTaskSwitchContext();
 }
 
+#if CFG_GENERAL_DMA
 void notify_dma(UINT32) {
   BaseType_t wake = pdFALSE;
   xSemaphoreGiveFromISR(dma_done, &wake);
   if (wake != pdFALSE) ::vTaskSwitchContext();
 }
+#endif
 
 // BK7238's RTOS tick uses timer 0 even when timer 1 is unavailable.
 uint32_t wire_micros_locked() {
@@ -95,7 +102,8 @@ void setup_spi() {
   write_reg(SPI_STAT, TX_FINISH_INT | TXFIFO_CLR_EN | RXFIFO_CLR_EN);
   value = GFUNC_MODE_SPI_DMA;
   sddev_control(GPIO_DEV_NAME, CMD_GPIO_ENABLE_SECOND, &value);
-  if (!CFG_GENERAL_DMA || (REG_READ(GENER_DMA4_REG20_CONF) & GDMA_X_DMA_EN)) {
+#if CFG_GENERAL_DMA
+  if (REG_READ(GENER_DMA4_REG20_CONF) & GDMA_X_DMA_EN) {
     ESP_LOGW(TAG, "DMA unavailable, using SPI FIFO in the output task");
     return;
   }
@@ -122,13 +130,48 @@ void setup_spi() {
   channel.param = wire.size();
   gdma_ctrl(CMD_GDMA_SET_TRANS_LENGTH, &channel);
   dma_ready = true;
+#endif
 }
 
-bool wait_wire_done(uint32_t start, uint32_t (*read_clock)()) {
-  while ((REG_READ(SPI_STAT) & TX_FINISH_INT) == 0) {
-    if (read_clock() - start > TX_TIMEOUT_US) return false;
+// Neither an IRQ nor a functioning sub-tick counter can be assumed while
+// filling the FIFO. Bound repeated reads of a stalled clock as well as time.
+class TxClock {
+ public:
+  explicit TxClock(uint32_t start) : last_(start) {}
+
+  bool stalled(uint32_t now) {
+    if (now != last_) {
+      last_ = now;
+      repeats_ = 0;
+    }
+    return ++repeats_ >= 64;
+  }
+
+ private:
+  uint32_t last_;
+  unsigned repeats_{0};
+};
+
+bool wait_spi(uint32_t flag, uint32_t start, uint32_t (*read_clock)()) {
+  TxClock clock(start);
+  while ((REG_READ(SPI_STAT) & flag) == 0) {
+    const uint32_t now = read_clock();
+    if (now - start > TX_TIMEOUT_US || clock.stalled(now)) return false;
   }
   return true;
+}
+
+void wait_reset(uint32_t end) {
+  TxClock clock(end);
+  for (;;) {
+    const uint32_t now = wire_micros();
+    if (now - end >= RESET_US) return;
+    if (clock.stalled(now)) {
+      // Even a delay starting just before the tick leaves a full tick low.
+      vTaskDelay(2);
+      return;
+    }
+  }
 }
 
 bool send_frame(const Frame &frame) {
@@ -140,6 +183,7 @@ bool send_frame(const Frame &frame) {
   write_reg(SPI_STAT, TX_FINISH_INT | TXFIFO_CLR_EN | RXFIFO_CLR_EN);
   const uint32_t start = wire_micros();
   bool success = true;
+#if CFG_GENERAL_DMA
   if (dma_ready) {
     GDMA_CFG_ST channel{};
     channel.channel = DMA;
@@ -150,32 +194,34 @@ bool send_frame(const Frame &frame) {
     channel.param = 1;
     gdma_ctrl(CMD_GDMA_SET_DMA_ENABLE, &channel);
     write_reg(SPI_CONFIG, SPI_LENGTH | SPI_TX_EN);
-    const bool irq = xSemaphoreTake(dma_done, pdMS_TO_TICKS(6)) == pdTRUE;
+    const bool irq = xSemaphoreTake(dma_done, std::max<TickType_t>(2, pdMS_TO_TICKS(6))) == pdTRUE;
     // TX_FINISH also covers a missed DMA notification if SPI sent all bytes.
-    success = (irq || (REG_READ(SPI_STAT) & TX_FINISH_INT)) && wait_wire_done(start, wire_micros);
+    success = wait_spi(TX_FINISH_INT, start, wire_micros);
     channel.param = 0;
     gdma_ctrl(CMD_GDMA_SET_DMA_ENABLE, &channel);
-    if (!irq || !success) {
+    // A single late interrupt should not force all future frames through FIFO.
+    if (irq && success) {
+      dma_misses = 0;
+    } else if (++dma_misses >= DMA_MISS_LIMIT) {
       gdma_ctrl(CMD_GDMA_CFG_FIN_INT_ENABLE, &channel);
       dma_ready = false;
     }
     gdma_ctrl(CMD_GDMA_CLR_FIN_INT_STATUS, &channel);
-  } else {
+  } else
+#endif
+  {
     // At 7.5 MHz the padded transfer occupies about 214 microseconds.
     // Keep the FIFO fed through the whole transfer without a task switch.
     const InterruptLock lock;
     write_reg(SPI_CONFIG, SPI_LENGTH | SPI_TX_EN);
     for (auto byte : wire) {
-      while ((REG_READ(SPI_STAT) & TXFIFO_WR_READ) == 0) {
-        if (wire_micros_locked() - start > TX_TIMEOUT_US) {
-          success = false;
-          break;
-        }
+      if (!wait_spi(TXFIFO_WR_READ, start, wire_micros_locked)) {
+        success = false;
+        break;
       }
-      if (!success) break;
       write_reg(SPI_DAT, byte);
     }
-    if (success) success = wait_wire_done(start, wire_micros_locked);
+    if (success) success = wait_spi(TX_FINISH_INT, start, wire_micros_locked);
   }
   write_reg(SPI_CONFIG, SPI_LENGTH);
   if (!success) write_reg(SPI_STAT, TX_FINISH_INT | TXFIFO_CLR_EN | RXFIFO_CLR_EN);
@@ -184,20 +230,21 @@ bool send_frame(const Frame &frame) {
 
 }  // namespace
 
-void StripOutput::setup() {
-  if (ready_) return;
-  ESP_LOGI(TAG, "Strip: %u zones, automatic render clock %u Hz, dithering available: %s, interpolation available: %s",
-           unsigned(ZONE_COUNT), unsigned(OUTPUT_LIMITS.hz), YESNO(OUTPUT_LIMITS.dithering()),
-           YESNO(OUTPUT_LIMITS.interpolation()));
+bool StripOutput::setup() {
+  if (ready_) return true;
+  ESP_LOGI(TAG, "Strip: %u zones, render clock %u Hz", unsigned(ZONE_COUNT), unsigned(OUTPUT_HZ));
   setup_spi();
   const auto output_priority = std::min<UBaseType_t>(uxTaskPriorityGet(nullptr) + 1U, configMAX_PRIORITIES - 1);
   ready_ = xTaskCreate([](void *self) { static_cast<StripOutput *>(self)->run_(); },
                        "ww_spi_tx", 1024, this, output_priority, &worker_task) == pdPASS;
   if (!ready_) {
     ESP_LOGE(TAG, "Could not start strip output task");
-    return;
+    return false;
   }
   ESP_LOGI(TAG, "P16 SPI %s, strip task priority=%u", dma_ready ? "DMA" : "FIFO", unsigned(output_priority));
+  // Clear any previously latched color even if the first target is already off.
+  xTaskNotifyGive(worker_task);
+  return true;
 }
 
 void StripOutput::configure_timer_(uint32_t period) {
@@ -234,20 +281,16 @@ void StripOutput::configure_timer_(uint32_t period) {
 }
 
 void StripOutput::submit(const RenderInput &input, bool timed) {
-  if (!ready_) return;
-  const uint32_t period = timed ? OUTPUT_LIMITS.period_us() : 0U;
-  const bool period_changed = period != prepared_period_;
-  if (!period_changed && last_input_ == input) return;
-  const uint32_t start = wire_micros();
+  if (!ready_ || (timed == last_timed_ && last_input_ == input)) return;
   last_input_ = input;
+  last_timed_ = timed;
   const auto frame = prepare_frame(input);
-  const uint32_t duration = wire_micros() - start;
+  const uint32_t period = timed || frame.needs_dithering() ? OUTPUT_PERIOD_US : 0U;
+  const bool period_changed = period != prepared_period_;
   {
     const InterruptLock lock;
     prepared_ = frame;
     prepared_period_ = period;
-    ++preparations_;
-    max_prepare_us_ = std::max(max_prepare_us_, duration);
   }
   // With the clock running, the next tick consumes the latest target.
   if (period == 0 || period_changed) xTaskNotifyGive(worker_task);
@@ -256,8 +299,8 @@ void StripOutput::submit(const RenderInput &input, bool timed) {
 void StripOutput::run_() {
   Frame sent{};
   StripRenderer renderer;
-  bool valid = false, wire_started = false, timed_step_seen = false;
-  uint32_t previous_step = 0, wire_end = 0;
+  bool valid = false, wire_started = false;
+  uint32_t wire_end = 0;
   TickType_t wait = pdMS_TO_TICKS(1000);
   while (true) {
     const uint32_t notifications = ulTaskNotifyTake(pdTRUE, wait);
@@ -268,84 +311,56 @@ void StripOutput::run_() {
       target = prepared_;
       period = prepared_period_;
     }
-    if (period != period_) {
-      configure_timer_(period);
-      timed_step_seen = false;
-    }
+    if (period != period_) configure_timer_(period);
     constexpr uint32_t tick_us = portTICK_PERIOD_MS * 1000U;
     const uint32_t fallback_ticks = (period + tick_us - 1U) / tick_us;
-    if (timer_running_ || !period) {
-      wait = pdMS_TO_TICKS(1000);
-    } else {
-      wait = fallback_ticks;
-    }
-
-    // With no timer notification, the writer's timeout also wakes the main loop.
+    // Give the hardware timer one extra RTOS tick before taking over if
+    // notifications stop. The one-second idle refresh is too slow for fades.
+    wait = period ? fallback_ticks + (timer_running_ ? 1U : 0U) : pdMS_TO_TICKS(1000);
     if (period && notifications == 0) App.wake_loop_threadsafe();
 
     // Consume the latest complete target without waiting for preparation.
     // ulTaskNotifyTake clears accumulated notifications, so missed slots
     // never produce a burst of writes.
     const uint32_t now = wire_micros();
-    if (period) {
-      const uint32_t expected = timer_running_ ? period : fallback_ticks * tick_us;
-      const uint32_t gap = now - previous_step;
-      const InterruptLock lock;
-      ++steps_;
-      if (timed_step_seen) {
-        max_step_gap_us_ = std::max(max_step_gap_us_, gap);
-        if (gap > expected + expected / 2U) ++late_steps_;
-      }
-      previous_step = now;
-      timed_step_seen = true;
-    }
     const auto frame = renderer.next(target, now);
     const bool refresh = target.on && now - wire_end >= 1000000U;
     if (valid && !refresh && frame == sent) continue;
 
-    const uint32_t since_wire = wire_micros() - wire_end;
-    if (wire_started && since_wire < RESET_US)
-      delayMicroseconds(RESET_US - since_wire);
+    if (wire_started && now - wire_end < RESET_US) wait_reset(wire_end);
     wire_started = true;
     const bool was_dma = dma_ready;
     valid = send_frame(frame);
     wire_end = wire_micros();
-    {
+    if (!valid || (was_dma && dma_misses != 0)) {
       const InterruptLock lock;
-      if (valid) ++frames_;
-      if (!valid || (was_dma && !dma_ready)) ++faults_;
+      ++faults_;
+      if (was_dma && !dma_ready) fell_back_ = true;
     }
-    if (valid)
+    if (valid) {
       sent = frame;
-    else
+    } else {
+      if (!period && was_dma) wait = 1;  // Retry static updates without waiting for the idle refresh.
       renderer.reset_error(target.on && target.source == Source::MANUAL);
+    }
   }
 }
 
-void StripOutput::log_stats(uint32_t now) {
-  if (!ready_ || now - stats_ms_ < 30000U) return;
-  uint32_t frames, faults, steps, late, longest, period, preparations, prepare_us;
-  bool timer;
+void StripOutput::report_faults(uint32_t now) {
+  if (now - last_report_ms_ < 30000U) return;
+  last_report_ms_ = now;
+  uint32_t faults;
+  bool fallback;
   {
     const InterruptLock lock;
-    frames = frames_;
     faults = faults_;
-    steps = steps_;
-    late = late_steps_;
-    longest = max_step_gap_us_;
-    period = period_;
-    timer = timer_running_;
-    preparations = preparations_;
-    prepare_us = max_prepare_us_;
-    frames_ = faults_ = steps_ = late_steps_ = max_step_gap_us_ = 0;
-    preparations_ = max_prepare_us_ = 0;
+    fallback = fell_back_;
+    faults_ = 0;
+    fell_back_ = false;
   }
-  const float seconds = float(now - stats_ms_) / 1000.0f;
-  ESP_LOGI(TAG, "steps/s=%.1f tx/s=%.1f period_us=%u clock=%s max_step_gap_us=%u late_steps=%u faults=%u "
-                "rgb/s=%.1f max_rgb_us=%u",
-           steps / seconds, frames / seconds, unsigned(period), !period ? "idle" : timer ? "timer" : "RTOS",
-           unsigned(longest), unsigned(late), unsigned(faults), preparations / seconds, unsigned(prepare_us));
-  stats_ms_ = now;
+  if (faults)
+    ESP_LOGW(TAG, "SPI transfer or DMA notification failures: %u%s", unsigned(faults),
+             fallback ? ", switched to FIFO" : "");
 }
 
 }  // namespace esphome::wall_washer

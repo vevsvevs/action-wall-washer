@@ -13,6 +13,7 @@
 #include "esphome/core/hal.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
+#include "input_activity.h"
 #include "manual.h"
 #include "output.h"
 #include "rainbow.h"
@@ -129,7 +130,8 @@ class RainbowEffect final : public light::AddressableLightEffect {
 class WallWasher final : public Component {
  public:
   void set_light(WallWasherLight *output) { output_ = output; }
-  void set_udp(uint16_t port, uint32_t timeout_ms, uint32_t transition_ms) {
+  void set_udp(uint16_t port, uint32_t timeout_ms, uint32_t transition_ms, uint32_t sender) {
+    sender_ = sender;
     port_ = port;
     timeout_ms_ = timeout_ms;
     transition_us_ = transition_ms * 1000U;
@@ -146,17 +148,21 @@ class WallWasher final : public Component {
     dithering_ = dithering;
   }
   void set_light_dithering(switch_::Switch *control) { light_dithering_ = control; }
-  float get_setup_priority() const override { return -100.0f; }
   void setup() override;
   void loop() override;
 
   UdpColor &udp_color() { return udp_color_; }
 
-  void set_cut_detection(uint8_t sensitivity) { cut_detection_ = std::min<uint8_t>(sensitivity, 10); }
-  void set_cut_boost(float fraction) { cut_boost_ = std::clamp(fraction, 0.0f, 1.0f); }
+  void set_cut_detection(float sensitivity) {
+    if (std::isfinite(sensitivity))
+      cut_detection_ = static_cast<uint8_t>(std::clamp(sensitivity, 0.0f, 10.0f) + 0.5f);
+  }
+  void set_cut_boost(float fraction) {
+    if (std::isfinite(fraction)) cut_boost_ = std::clamp(fraction, 0.0f, 1.0f);
+  }
 
   bool active() const { return source_ == Source::UDP && requested_on_; }
-  float input_fps() const { return active() && cadence_.period() != 0 ? 1000000.0f / cadence_.period() : 0.0f; }
+  float input_fps() const { return active() && activity_.period() != 0 ? 1000000.0f / activity_.period() : 0.0f; }
   const char *source_name() const {
     if (!requested_on_) return "Off";
     if (source_ == Source::UDP) return "HyperHDR / UDP";
@@ -179,9 +185,9 @@ class WallWasher final : public Component {
   size_t next_shade_{0};
   uint32_t transition_us_{250000};
 
-  std::unique_ptr<socket::Socket> socket_;
+  std::unique_ptr<socket::UDPSocket> socket_;
   UdpActivity activity_;
-  FrameCadence cadence_;
+  uint32_t sender_{0}, ambilight_index_{0};
   SceneCutDetector cuts_;
   UdpColor udp_color_;
   StripOutput wire_;
@@ -191,7 +197,7 @@ class WallWasher final : public Component {
   float cut_boost_{0.8f};
   uint8_t cut_detection_{5};
   bool first_video_frame_{false}, scene_cut_{false};
-  bool fade_window_{false}, tried_open_{false};
+  bool fade_window_{false}, tried_open_{false}, drain_pending_{false};
   bool armed_{false}, requested_on_{false}, fast_power_off_{false};
   Frame rgb_{};
   Levels udp_levels_{};

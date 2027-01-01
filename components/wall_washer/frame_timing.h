@@ -19,7 +19,14 @@ using SmoothedLevels = std::array<uint32_t, Frame{}.size()>;
 class FrameCadence {
  public:
   void observe_udp(uint32_t now, uint32_t packets) {
-    if (!this->update_time_(now)) {
+    if (packets == 0) return;
+    const uint32_t elapsed = now - this->last_;
+    this->last_ = now;
+    if (!this->started_ || elapsed > 1000000U) {
+      this->started_ = true;
+      this->period_ = 0;
+      this->count_ = this->next_ = 0;
+      this->udp_window_packets_ = 0;
       this->udp_window_start_ = now;
       return;
     }
@@ -39,31 +46,21 @@ class FrameCadence {
  private:
   static constexpr uint32_t UDP_WINDOW_US = 200000U;
 
-  bool update_time_(uint32_t now) {
-    this->elapsed_ = now - this->last_;
-    this->last_ = now;
-    if (!this->started_ || this->elapsed_ > 1000000U) {
-      this->started_ = true;
-      this->elapsed_ = this->period_ = 0;
-      this->count_ = this->next_ = 0;
-      this->udp_window_packets_ = 0;
-      return false;
-    }
-    return true;
-  }
-
   void record_period_(uint32_t period) {
     this->intervals_[this->next_] = period;
     this->next_ = (this->next_ + 1U) % this->intervals_.size();
     this->count_ = std::min(this->count_ + 1U, this->intervals_.size());
     auto sorted = this->intervals_;
-    std::sort(sorted.begin(), sorted.begin() + this->count_);
+    // At most five samples. Keep the sort small on the MCU.
+    for (size_t i = 1; i < this->count_; ++i)
+      for (size_t j = i; j && sorted[j - 1] > sorted[j]; --j)
+        std::swap(sorted[j - 1], sorted[j]);
     this->period_ = (sorted[(this->count_ - 1U) / 2U] + sorted[this->count_ / 2U]) / 2U;
   }
 
   std::array<uint32_t, 5> intervals_{};
   size_t count_{0}, next_{0};
-  uint32_t last_{0}, elapsed_{0}, period_{0};
+  uint32_t last_{0}, period_{0};
   uint32_t udp_window_start_{0}, udp_window_packets_{0};
   bool started_{false};
 };
